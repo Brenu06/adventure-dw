@@ -1,0 +1,3 @@
+# Dependências compartilhadas pela CLI e pelas DAGs.
+psycopg[binary]==3.3.5
+pymssql==2.4.1

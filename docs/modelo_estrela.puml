@@ -1,0 +1,68 @@
+@startuml modelo_estrela
+skinparam linetype ortho
+skinparam shadowing false
+
+entity "dw.fact_sales" as fato {
+  * sales_order_id : integer
+  * sales_order_detail_id : integer
+  --
+  order_date_key : integer
+  product_key : bigint
+  customer_key : bigint
+  salesperson_key : bigint
+  territory_key : bigint
+  order_qty : integer
+  unit_price : numeric
+  gross_amount : numeric
+  discount_amount : numeric
+  net_amount : numeric
+  total_due : numeric
+}
+
+entity "dw.dim_date" as data {
+  * date_key : integer
+  --
+  full_date : date
+  year : smallint
+  month : smallint
+  quarter : smallint
+}
+
+entity "dw.dim_product" as produto {
+  * product_key : bigint
+  --
+  product_id : integer
+  product_name : text
+  product_category : text
+  product_subcategory : text
+}
+
+entity "dw.dim_customer" as cliente {
+  * customer_key : bigint
+  --
+  customer_id : integer
+  customer_name : text
+  customer_type : text
+}
+
+entity "dw.dim_salesperson" as vendedor {
+  * salesperson_key : bigint
+  --
+  salesperson_id : integer
+  salesperson_name : text
+}
+
+entity "dw.dim_territory" as territorio {
+  * territory_key : bigint
+  --
+  territory_id : integer
+  territory_name : text
+  country_region : text
+}
+
+data ||--o{ fato
+produto ||--o{ fato
+cliente ||--o{ fato
+vendedor ||--o{ fato
+territorio ||--o{ fato
+@enduml
