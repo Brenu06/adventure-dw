@@ -34,14 +34,3 @@ ON CONFLICT (sales_order_id, sales_order_detail_id) DO UPDATE SET
     freight_amount = EXCLUDED.freight_amount,
     total_due = EXCLUDED.total_due,
     modified_at = EXCLUDED.modified_at;
-
-UPDATE dw.etl_watermark w
-SET last_modified_at = i.ultima_modificacao,
-    updated_at = CURRENT_TIMESTAMP
-FROM (
-    SELECT MAX(modified_at) AS ultima_modificacao
-    FROM stage.item
-) i
-WHERE w.source_name = 'sales'
-  AND i.ultima_modificacao IS NOT NULL
-  AND i.ultima_modificacao > w.last_modified_at;

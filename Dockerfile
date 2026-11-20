@@ -20,5 +20,5 @@ COPY --chown=airflow:root etl ./etl
 COPY --chown=airflow:root iniciar_airflow.py ./
 COPY --chown=airflow:root sql ./sql
 COPY --chown=airflow:root dags ./dags
-ENV PYTHONPATH=/app/etl PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 CMD ["python", "/app/iniciar_airflow.py"]

@@ -9,15 +9,27 @@ except ImportError:
 def obter_watermark(target):
     target.execute(
         """
-        INSERT INTO dw.etl_watermark (source_name)
+        INSERT INTO stage.etl_watermark (source_name)
         VALUES ('sales')
         ON CONFLICT (source_name) DO NOTHING
         """
     )
     row = target.execute(
-        "SELECT last_modified_at FROM dw.etl_watermark WHERE source_name = 'sales'"
+        "SELECT last_modified_at FROM stage.etl_watermark WHERE source_name = 'sales'"
     ).fetchone()
     return row["last_modified_at"]
+
+
+def atualizar_watermark(target, cutoff):
+    target.execute(
+        """
+        UPDATE stage.etl_watermark
+        SET last_modified_at = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE source_name = 'sales'
+        """,
+        (cutoff,),
+    )
 
 
 def limpar_stage(target):
@@ -29,7 +41,35 @@ def limpar_stage(target):
     )
 
 
-def extrair(source_config=None, target_config=None):
+def sincronizar_stage(etl_config, dw_config):
+    with target_connection(etl_config) as origin, target_connection(dw_config, "adventureworks_dw") as destino:
+        tabelas = (
+            "produto",
+            "cliente",
+            "territorio",
+            "vendedor",
+            "pedido",
+            "item",
+        )
+        destino.execute(
+            "TRUNCATE stage.produto, stage.cliente, stage.territorio, "
+            "stage.vendedor, stage.pedido, stage.item"
+        )
+        for tabela in tabelas:
+            rows = origin.execute(f"SELECT * FROM stage.{tabela}").fetchall()
+            if not rows:
+                continue
+            colunas = list(rows[0].keys())
+            placeholders = ", ".join(["%s"] * len(colunas))
+            destinos = ", ".join(colunas)
+            destino.cursor().executemany(
+                f"INSERT INTO stage.{tabela} ({destinos}) VALUES ({placeholders})",
+                [tuple(row.values()) for row in rows],
+            )
+        destino.commit()
+
+
+def extrair(source_config=None, etl_config=None, dw_config=None):
     query = """
     SELECT h.SalesOrderID AS sales_order_id,
            d.SalesOrderDetailID AS sales_order_detail_id,
@@ -67,7 +107,10 @@ def extrair(source_config=None, target_config=None):
     WHERE d.ModifiedDate > %s OR h.ModifiedDate > %s
     ORDER BY modified_at, d.SalesOrderID, d.SalesOrderDetailID
     """
-    with source_connection(source_config) as source, target_connection(target_config) as target:
+    if dw_config is None:
+        dw_config = etl_config
+
+    with source_connection(source_config) as source, target_connection(etl_config) as target:
         cutoff = obter_watermark(target)
         source_cursor = source.cursor(as_dict=True)
         source_cursor.execute(query, (cutoff, cutoff))
@@ -76,6 +119,8 @@ def extrair(source_config=None, target_config=None):
         limpar_stage(target)
         if not rows:
             target.commit()
+            if dw_config is not None:
+                sincronizar_stage(etl_config, dw_config)
             return {"linhas": 0, "watermark": cutoff.isoformat()}
 
         produtos = {r["product_id"]: (
@@ -135,5 +180,10 @@ def extrair(source_config=None, target_config=None):
                     for r in rows
                 ],
             )
+        nova_modificacao = max(r["modified_at"] for r in rows)
+        atualizar_watermark(target, nova_modificacao)
         target.commit()
-        return {"linhas": len(rows), "watermark": cutoff.isoformat()}
+
+    if dw_config is not None:
+        sincronizar_stage(etl_config, dw_config)
+    return {"linhas": len(rows), "watermark": nova_modificacao.isoformat()}

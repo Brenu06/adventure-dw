@@ -38,10 +38,10 @@ def _criar_views(target):
     target.execute(KPI_FILE.read_text(encoding="utf-8"))
 
 
-def kpi(nome, target_config=None):
+def kpi(nome, target_config=None, database=None):
     if nome not in VIEWS:
         raise ValueError(f"Indicador desconhecido: {nome}")
-    with target_connection(target_config) as target:
+    with target_connection(target_config, database) as target:
         _criar_views(target)
         rows = target.execute(f"SELECT * FROM dw.{nome}")
         return [

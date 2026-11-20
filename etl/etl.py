@@ -16,16 +16,17 @@ ROOT = Path(__file__).resolve().parent.parent
 SQL = ROOT / "sql"
 
 
-def executar_sql(relativo, target_config=None):
+def executar_sql(relativo, target_config=None, database=None):
     texto = (SQL / relativo).read_text(encoding="utf-8")
-    with target_connection(target_config) as target, target.transaction():
+    with target_connection(target_config, database) as target, target.transaction():
         target.execute(texto)
 
 
-def init(target_config=None):
-    executar_sql("dw.sql", target_config)
-    executar_sql("stage.sql", target_config)
-    executar_sql("kpis.sql", target_config)
+def init(etl_config=None, dw_config=None):
+    executar_sql("stage.sql", etl_config, "adventureworks_etl")
+    executar_sql("stage.sql", dw_config, "adventureworks_dw")
+    executar_sql("dw.sql", dw_config, "adventureworks_dw")
+    executar_sql("kpis.sql", dw_config, "adventureworks_dw")
     return {"estrutura": "pronta"}
 
 

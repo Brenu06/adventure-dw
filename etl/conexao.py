@@ -34,12 +34,12 @@ def source_connection(connection=None):
     )
 
 
-def target_connection(connection=None):
+def target_connection(connection=None, database=None):
     if connection is not None:
         return psycopg.connect(
             host=connection.host,
             port=connection.port,
-            dbname=connection.schema,
+            dbname=database or connection.schema,
             user=connection.login,
             password=connection.password,
             row_factory=dict_row,

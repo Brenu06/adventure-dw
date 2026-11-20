@@ -1,12 +1,27 @@
 # Mantém configurações locais fora de novos commits; não remove arquivos já versionados.
 .env
 .env.*
+
 # O modelo de configuração é a exceção permitida para documentação.
 !.env.example
+
 # Artefatos gerados pelo Python não fazem parte do código-fonte.
 __pycache__/
 *.pyc
+
 # Saídas locais e backups volumosos ou incompletos ficam fora do versionamento.
 saidas/
 /backups/*.bak
 /backups/*.partial
+
+# Arquivos de configuração do editor de código e IDEs não devem ser versionados.
+.vscode/
+.idea/
+
+# Arquivos de log e depuração não devem ser versionados.
+*.log
+
+#Arquivos md
+TESTE.md
+apoio1.md
+apoio2.md

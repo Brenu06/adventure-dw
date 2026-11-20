@@ -23,18 +23,29 @@ def registrar_conexoes():
         Fernet(part.strip().encode())
     specs = (
         ("adventureworks_source", "mssql", ("SOURCE_HOST", "SOURCE_PORT", "SOURCE_DB", "SOURCE_USER", "MSSQL_SA_PASSWORD")),
-        ("adventureworks_dw", "postgres", ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")),
+        ("adventureworks_etl", "postgres", ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")),
     )
     with create_session() as session:
         for conn_id, conn_type, names in specs:
             if "AIRFLOW_CONN_" + conn_id.upper() in os.environ:
                 raise RuntimeError("Remova a sobreposição por ambiente de " + conn_id)
             connection = session.query(Connection).filter_by(conn_id=conn_id).one_or_none()
+            host, port, database, login, password = (os.environ[name] for name in names)
             if connection is None:
-                host, port, database, login, password = (os.environ[name] for name in names)
                 connection = Connection(conn_id=conn_id, conn_type=conn_type, host=host,
                                         port=int(port), schema=database, login=login, password=password)
                 session.add(connection)
+            else:
+                connection.conn_type = conn_type
+                connection.host = host
+                connection.port = int(port)
+                connection.schema = database
+                connection.login = login
+                connection.set_password(password)
+
+            old_dw = session.query(Connection).filter_by(conn_id="adventureworks_dw").one_or_none()
+            if old_dw is not None:
+                session.delete(old_dw)
             # Campos existentes também são conferidos; a senha nunca vai para logs.
             if (connection.conn_type != conn_type or
                     not all((connection.host, connection.schema, connection.login, connection.password)) or

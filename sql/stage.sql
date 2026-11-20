@@ -1,5 +1,11 @@
 CREATE SCHEMA IF NOT EXISTS stage;
 
+CREATE TABLE IF NOT EXISTS stage.etl_watermark (
+    source_name text PRIMARY KEY,
+    last_modified_at timestamp NOT NULL DEFAULT '1900-01-01',
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS stage.produto (
     product_id integer PRIMARY KEY,
     product_name text NOT NULL,
