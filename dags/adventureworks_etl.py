@@ -1,4 +1,4 @@
-"""DAG incremental com ramificações paralelas e tarefas curtas."""
+"""Fluxo AdventureWorks: preparação, stage, dimensões, fato e indicadores."""
 
 from datetime import datetime, timedelta, timezone
 import json
@@ -6,22 +6,48 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
 from airflow.sdk import TaskGroup, dag, get_current_context, task
 
 
-DIMENSOES = ("date", "product", "customer", "salesperson", "territory")
+DW = "adventureworks_dw"
 INDICADORES = (
-    "receita_liquida_mensal",
-    "ticket_medio",
-    "pedidos_por_territorio",
-    "margem_por_categoria",
-    "desconto_medio_por_produto",
-    "unidades_por_produto",
-    "participacao_por_categoria",
-    "crescimento_mensal",
-    "receita_por_vendedor",
-    "taxa_de_desconto",
+    "kpi_receita_liquida_mensal",
+    "kpi_ticket_medio",
+    "kpi_pedidos_por_territorio",
+    "kpi_margem_por_categoria",
+    "kpi_desconto_medio_por_produto",
+    "kpi_unidades_por_produto",
+    "kpi_participacao_por_categoria",
+    "kpi_crescimento_mensal",
+    "kpi_receita_por_vendedor",
+    "kpi_taxa_de_desconto",
 )
+
+
+def conexoes_do_airflow():
+    """Resolve as Connections do Airflow pelos seus conn_id."""
+    from airflow.sdk import Connection
+
+    connections = {}
+    for conn_id, tipo in (("adventureworks_source", "mssql"), (DW, "postgres")):
+        connection = Connection.get(conn_id)
+        if connection.conn_type != tipo:
+            raise RuntimeError(f"Connection {conn_id} deve ser do tipo {tipo}.")
+        if not all((connection.host, connection.port, connection.schema,
+                    connection.login, connection.password)):
+            raise RuntimeError(f"Connection incompleta: {conn_id}.")
+        connections[conn_id] = connection
+    return connections["adventureworks_source"], connections[DW]
+
+
+def sql(task_id, arquivo):
+    return SQLExecuteQueryOperator(
+        task_id=task_id,
+        conn_id=DW,
+        sql=arquivo,
+        autocommit=False,
+    )
 
 
 @dag(
@@ -31,138 +57,68 @@ INDICADORES = (
     catchup=False,
     max_active_runs=1,
     max_active_tasks=4,
+    template_searchpath=["/app/sql"],
     dagrun_timeout=timedelta(minutes=45),
     default_args={
         "retries": 2,
         "retry_delay": timedelta(seconds=30),
         "execution_timeout": timedelta(minutes=30),
     },
-    tags=["adventureworks", "incremental", "indicadores"],
+    tags=["adventureworks", "incremental", "stage"],
 )
 def vendas():
-    with TaskGroup("preparacao", tooltip="Pré-condições independentes"):
-        @task(task_id="verificar_dw")
-        def verificar_dw():
-            from etl import execute_schema, target_connection
+    with TaskGroup("preparacao", tooltip="Cria e confere os schemas"):
+        estrutura = sql("verificar_dw", "preparacao/estrutura.sql")
 
-            with target_connection() as target:
-                execute_schema(target)
-                target.commit()
-            return "dw_schema_ok"
+        @task(task_id="inicializar_estrutura")
+        def inicializar_estrutura():
+            from etl import init
 
-        @task(task_id="verificar_origem")
-        def verificar_origem():
-            from etl import source_connection
+            _, target = conexoes_do_airflow()
+            return init(target)
 
-            with source_connection() as source:
-                source.cursor().execute("SELECT 1")
-            return "origem_ok"
+        inicializar = inicializar_estrutura()
 
-        estrutura = verificar_dw()
-        origem = verificar_origem()
+    with TaskGroup("extracao", tooltip="Origem -> stage"):
+        @task(task_id="extrair_para_stage", pool="origem_sqlserver")
+        def extrair_para_stage():
+            from etl import extrair
 
-    with TaskGroup("extracao", tooltip="Carga incremental da origem"):
-        @task(task_id="carregar_incremental", pool="origem_sqlserver")
-        def carregar_incremental():
-            from etl import run
+            source, target = conexoes_do_airflow()
+            return extrair(source, target)
 
-            return run()
+        carga_stage = extrair_para_stage()
 
-        carga = carregar_incremental()
+    with TaskGroup("dimensoes", tooltip="Stage -> dimensoes"):
+        dimensoes = {
+            nome: sql(f"carregar_dim_{nome}", f"carga/dim_{nome}.sql")
+            for nome in ("produto", "cliente", "territorio", "vendedor", "data")
+        }
 
-    with TaskGroup("dimensoes", tooltip="Validações paralelas das dimensões"):
-        @task
-        def validar_dimensao(nome):
-            from etl import target_connection
+    with TaskGroup("fato", tooltip="Stage -> fato"):
+        fato = sql("carregar_fato_venda", "carga/fato_venda.sql")
 
-            tabelas = {
-                "date": "dw.dim_date",
-                "product": "dw.dim_product",
-                "customer": "dw.dim_customer",
-                "salesperson": "dw.dim_salesperson",
-                "territory": "dw.dim_territory",
-            }
-            with target_connection() as target:
-                total = target.execute(
-                    f"SELECT COUNT(*) AS total FROM {tabelas[nome]}"
-                ).fetchone()["total"]
-            if total == 0:
-                raise RuntimeError(f"A dimensão {nome} está vazia.")
-            return {"dimensao": nome, "linhas": total}
-
-        dimensoes = [
-            validar_dimensao.override(task_id=f"validar_{nome}")(nome)
-            for nome in DIMENSOES
+    with TaskGroup("qualidade", tooltip="Validacoes da carga"):
+        qualidade = [
+            sql(f"validar_{nome}", f"qualidade/{nome}.sql")
+            for nome in ("cabecalhos", "datas", "checkpoints")
         ]
 
-    with TaskGroup("fato", tooltip="Validação da tabela fato"):
-        @task(task_id="validar_fato")
-        def validar_fato():
-            from etl import target_connection
-
-            with target_connection() as target:
-                total = target.execute(
-                    "SELECT COUNT(*) AS total FROM dw.fact_sales"
-                ).fetchone()["total"]
-            if total == 0:
-                raise RuntimeError("A tabela fato está vazia.")
-            return total
-
-        fato = validar_fato()
-
-    with TaskGroup("indicadores", tooltip="Dez indicadores calculados em paralelo"):
+    with TaskGroup("indicadores", tooltip="Dez indicadores em views SQL"):
         @task
         def calcular_indicador(nome):
             from etl import kpi
 
-            return {"nome": nome, "resultado": kpi(nome)}
+            _, target = conexoes_do_airflow()
+            return {"nome": nome, "resultado": kpi(nome, target)}
 
-        indicadores = {
-            nome: calcular_indicador.override(task_id=f"calcular_{nome}")(nome)
+        indicadores = [
+            calcular_indicador.override(task_id=f"calcular_{nome}")(nome)
             for nome in INDICADORES
-        }
-
-    with TaskGroup("qualidade", tooltip="Validações independentes da carga"):
-        @task
-        def validar_qualidade(regra):
-            from etl import target_connection
-
-            consultas = {
-                "watermark": """
-                    SELECT COUNT(*) AS total
-                    FROM dw.etl_watermark
-                    WHERE source_name = 'sales'
-                """,
-                "duplicidade": """
-                    SELECT COUNT(*) AS total
-                    FROM (
-                        SELECT sales_order_id, sales_order_detail_id, COUNT(*) AS quantidade
-                        FROM dw.fact_sales
-                        GROUP BY sales_order_id, sales_order_detail_id
-                        HAVING COUNT(*) > 1
-                    ) duplicados
-                """,
-                "chaves_nulas": """
-                    SELECT COUNT(*) AS total
-                    FROM dw.fact_sales
-                    WHERE product_key IS NULL OR customer_key IS NULL
-                """,
-            }
-            with target_connection() as target:
-                resultado = target.execute(consultas[regra]).fetchone()["total"]
-            if regra == "watermark" and resultado != 1:
-                raise RuntimeError("Watermark da carga não encontrado.")
-            if regra != "watermark" and resultado != 0:
-                raise RuntimeError(f"Falha de qualidade: {regra}.")
-            return {"regra": regra, "resultado": resultado}
-
-        qualidades = [
-            validar_qualidade.override(task_id=f"validar_{regra}")(regra)
-            for regra in ("watermark", "duplicidade", "chaves_nulas")
         ]
 
     @task(task_id="gerar_evidencias")
-    def gerar_evidencias(resultados, qualidades):
+    def gerar_evidencias(indicadores):
         context = get_current_context()
         identificador = f"{context['dag'].dag_id}-{context['run_id']}-{uuid4()}"
         pasta = Path(os.environ["AIRFLOW_HOME"]) / "saidas" / identificador
@@ -170,24 +126,21 @@ def vendas():
         arquivo = pasta / "indicadores.json"
         with arquivo.open("x", encoding="utf-8") as output:
             json.dump(
-                {
-                    "dag_id": context["dag"].dag_id,
-                    "run_id": context["run_id"],
-                    "indicadores": resultados,
-                    "qualidade": qualidades,
-                },
+                {"dag_id": context["dag"].dag_id,
+                 "run_id": context["run_id"],
+                 "indicadores": indicadores},
                 output,
                 ensure_ascii=False,
                 indent=2,
             )
         return str(arquivo)
 
-    [estrutura, origem] >> carga
-    carga >> dimensoes
-    dimensoes >> fato
-    fato >> list(indicadores.values())
-    fato >> qualidades
-    gerar_evidencias(list(indicadores.values()), qualidades)
+    [estrutura, inicializar] >> carga_stage
+    carga_stage >> list(dimensoes.values())
+    list(dimensoes.values()) >> fato
+    fato >> qualidade
+    fato >> indicadores
+    qualidade >> gerar_evidencias(indicadores)
 
 
 vendas()

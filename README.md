@@ -5,9 +5,15 @@ em Python e orquestração pelo Apache Airflow.
 
 ## Organização
 
-- `sql/01_dw_schema.sql`: esquema estrela, tabelas de dimensões, fato e watermark.
-- `sql/02_indicadores.sql`: dez consultas SQL dos indicadores.
-- `etl/etl.py`: extração do SQL Server, transformação e carga incremental no PostgreSQL.
+- `sql/dw.sql`: criação das tabelas analíticas.
+- `sql/stage.sql`: criação das tabelas intermediárias.
+- `sql/carga/`: cargas separadas das dimensões e da fato.
+- `sql/qualidade/`: validações da carga.
+- `sql/kpis.sql`: views dos dez indicadores.
+- `etl/etl.py`: interface curta que coordena a carga.
+- `etl/extracao.py`: extração do SQL Server e gravação na stage.
+- `etl/conexao.py`: conexões PostgreSQL e SQL Server.
+- `etl/indicadores.py`: consulta das views dos indicadores.
 - `dags/adventureworks_etl.py`: DAG diária que executa a carga incremental.
 - `docs/modelo_estrela.puml`: diagrama do Star Schema.
 - `docs/dicionario_dados.md`: dicionário resumido das tabelas analíticas.

@@ -1,0 +1,3 @@
+-- Este projeto utiliza watermark de ModifiedDate.
+-- Para cada extracao, a origem fornece registros com data posterior
+-- ao ultimo valor gravado em dw.etl_watermark.

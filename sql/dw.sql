@@ -77,7 +77,3 @@ CREATE TABLE IF NOT EXISTS dw.fact_sales (
     modified_at timestamp NOT NULL,
     UNIQUE (sales_order_id, sales_order_detail_id)
 );
-
-CREATE INDEX IF NOT EXISTS ix_fact_sales_order_date ON dw.fact_sales(order_date_key);
-CREATE INDEX IF NOT EXISTS ix_fact_sales_product ON dw.fact_sales(product_key);
-CREATE INDEX IF NOT EXISTS ix_fact_sales_customer ON dw.fact_sales(customer_key);

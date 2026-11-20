@@ -35,3 +35,17 @@ Cada registro de `dw.fact_sales` representa uma linha de
 `dw.etl_watermark` guarda o último `ModifiedDate` processado. A próxima
 execução consulta somente registros posteriores a esse valor e usa `UPSERT`
 para atualizar registros já existentes sem duplicá-los.
+
+## Tabelas da stage
+
+Os dados extraídos ficam temporariamente no schema `stage` antes de serem
+carregados nas dimensões e na fato:
+
+| Stage | Conteúdo |
+|---|---|
+| `stage.produto` | Dados alterados de produto. |
+| `stage.cliente` | Dados alterados de cliente. |
+| `stage.territorio` | Dados alterados de território. |
+| `stage.vendedor` | Dados alterados de vendedor. |
+| `stage.pedido` | Cabeçalho dos pedidos alterados. |
+| `stage.item` | Linhas dos pedidos alteradas. |
