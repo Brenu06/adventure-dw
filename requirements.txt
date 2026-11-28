@@ -1,3 +1,4 @@
-# Dependências compartilhadas pela CLI e pelas DAGs.
+# Driver PostgreSQL com binários; versões fixadas ajudam a reproduzir o ambiente.
 psycopg[binary]==3.3.5
+# Driver do SQL Server: extração e preparação explícita da origem.
 pymssql==2.4.1

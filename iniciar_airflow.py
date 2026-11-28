@@ -1,4 +1,8 @@
-"""Inicialização do laboratório; não prepara nem carrega os bancos de vendas."""
+"""Inicialização do Airflow. Não prepara nem carrega os bancos de vendas.
+
+As Connections adventureworks_source e adventureworks_etl são cadastradas
+manualmente na interface (Admin -> Connections); nenhuma senha de banco passa por aqui.
+"""
 
 import json
 import os
@@ -6,54 +10,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 from urllib.parse import quote
-
-
-def registrar_conexoes():
-    """Cadastro administrativo inicial; nunca sobrescreve edições da interface."""
-    # Imports após a migração: o airflow.cfg e sua chave persistente já existem.
-    from airflow.configuration import conf
-    from airflow.models.connection import Connection
-    from airflow.utils.session import create_session
-    from cryptography.fernet import Fernet
-
-    key = conf.get("core", "fernet_key").strip()
-    if not key:
-        raise RuntimeError("Chave Fernet ausente no volume persistente do Airflow.")
-    for part in key.split(","):
-        Fernet(part.strip().encode())
-    specs = (
-        ("adventureworks_source", "mssql", ("SOURCE_HOST", "SOURCE_PORT", "SOURCE_DB", "SOURCE_USER", "MSSQL_SA_PASSWORD")),
-        ("adventureworks_etl", "postgres", ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")),
-    )
-    with create_session() as session:
-        for conn_id, conn_type, names in specs:
-            if "AIRFLOW_CONN_" + conn_id.upper() in os.environ:
-                raise RuntimeError("Remova a sobreposição por ambiente de " + conn_id)
-            connection = session.query(Connection).filter_by(conn_id=conn_id).one_or_none()
-            host, port, database, login, password = (os.environ[name] for name in names)
-            if connection is None:
-                connection = Connection(conn_id=conn_id, conn_type=conn_type, host=host,
-                                        port=int(port), schema=database, login=login, password=password)
-                session.add(connection)
-            else:
-                connection.conn_type = conn_type
-                connection.host = host
-                connection.port = int(port)
-                connection.schema = database
-                connection.login = login
-                connection.set_password(password)
-
-            old_dw = session.query(Connection).filter_by(conn_id="adventureworks_dw").one_or_none()
-            if old_dw is not None:
-                session.delete(old_dw)
-            # Campos existentes também são conferidos; a senha nunca vai para logs.
-            if (connection.conn_type != conn_type or
-                    not all((connection.host, connection.schema, connection.login, connection.password)) or
-                    not isinstance(connection.port, int) or not 1 <= connection.port <= 65535):
-                raise RuntimeError("Connection incompleta ou de tipo incorreto: " + conn_id)
-            session.flush()
-            if not connection.is_encrypted:
-                raise RuntimeError("Senha não criptografada na Connection " + conn_id)
 
 
 def main():
@@ -80,13 +36,10 @@ def main():
     finally:
         Path(temporary).unlink(missing_ok=True)
     os.environ["AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS"] = f"{user}:admin"
-    # A URI fica somente no ambiente do processo, sem aparecer no comando/log.
+    # A URI fica somente no ambiente do processo, sem aparecer no comando ou no log.
     os.environ["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"] = (
-        "postgresql+psycopg2://airflow:"
-        + quote(password, safe="")
-        + "@airflow-db:5432/airflow"
+        "postgresql+psycopg2://airflow:" + quote(password, safe="") + "@airflow-db:5432/airflow"
     )
-    # Migração e cadastro cuidam só dos metadados do Airflow, sem carregar o DW.
     try:
         subprocess.run(["airflow", "db", "migrate"], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -94,9 +47,8 @@ def main():
         subprocess.run(["airflow", "pools", "set", "origem_sqlserver", "2",
                         "Leituras simultâneas permitidas no banco de produção"], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        registrar_conexoes()
     except Exception:
-        raise SystemExit("Inicialização interrompida: confira metadados, Fernet e Connections. Credenciais omitidas.") from None
+        raise SystemExit("Inicialização interrompida: confira o banco de metadados.") from None
     os.execvp("airflow", ["airflow", "standalone"])
 
 

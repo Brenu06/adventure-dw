@@ -1,20 +1,7 @@
 # Identifica o projeto Compose e o prefixo dos recursos criados por ele.
 name: adventureworks-simples
 
-# As duas formas de executar o ETL recebem a mesma configuração.
-# Âncora YAML reutilizada na CLI e no Airflow; nomes dos serviços resolvem na rede interna.
-x-etl-env: &etl-env
-  SOURCE_HOST: sqlserver
-  SOURCE_PORT: "1433"
-  SOURCE_DB: AdventureWorks2016
-  SOURCE_USER: sa
-  MSSQL_SA_PASSWORD: ${PGETL_PASSWORD:?Preencha PGETL_PASSWORD no .env}
-  PGHOST: postgres-etl
-  PGPORT: "5432"
-  PGDATABASE: adventureworks_etl
-  PGUSER: etl
-  PGPASSWORD: ${PGETL_PASSWORD:?Preencha PGETL_PASSWORD no .env}
-
+# PGETL_PASSWORD só cria os servidores de banco. O ETL usa as Connections do Airflow.
 services:
   # Origem transacional. O backup é montado somente para leitura (:ro).
   sqlserver:
@@ -38,7 +25,8 @@ services:
       timeout: 5s
       retries: 30
 
-  # Destino do DW; o volume preserva os dados quando o contêiner é recriado.
+  # Servidor com dois bancos separados: adventureworks_etl (stage, checkpoints e
+  # auditoria) e adventureworks_dw (modelo estrela e indicadores).
   postgres-etl:
     image: postgres:17
     environment:
@@ -48,30 +36,16 @@ services:
     ports:
       - "127.0.0.1:54332:5432"
     volumes:
-      - destino_etl:/var/lib/postgresql/data
+      - dados_etl_dw:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -U etl -d adventureworks_etl"]
       interval: 5s
       timeout: 5s
       retries: 30
 
-  # Ferramenta de execução sob demanda, habilitada pelo perfil tools.
-  etl:
-    build:
-      context: .
-      target: cli
-    environment: *etl-env
-    profiles: [tools]
-    depends_on:
-      sqlserver:
-        condition: service_healthy
-      postgres-etl:
-        condition: service_healthy
-
-  # Metadados do Airflow ficam separados dos dados analíticos do DW.
+  # Metadados do Airflow, onde ficam as Connections criptografadas.
   airflow-db:
     image: postgres:17
-    profiles: [airflow]
     environment:
       POSTGRES_DB: airflow
       POSTGRES_USER: airflow
@@ -84,18 +58,16 @@ services:
       timeout: 5s
       retries: 30
 
-  # O perfil airflow habilita a orquestração e seu banco de metadados.
   airflow:
-    build:
-      context: .
-      target: airflow
-    profiles: [airflow]
+    build: .
     environment:
-      <<: *etl-env
       AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Preencha AIRFLOW_DB_PASSWORD no .env}
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Preencha AIRFLOW_DB_PASSWORD no .env}@airflow-db:5432/airflow
       AIRFLOW_USER: ${AIRFLOW_USER:?Preencha AIRFLOW_USER no .env}
       AIRFLOW_PASSWORD: ${AIRFLOW_PASSWORD:?Preencha AIRFLOW_PASSWORD no .env}
+      # Comandos "docker compose exec airflow airflow ..." montam a URI do banco de
+      # metadados na hora, a partir da senha; a URI completa não fica no ambiente.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: >-
+        python -c "import os, sys, urllib.parse as u; sys.stdout.write('postgresql+psycopg2://airflow:' + u.quote(os.environ['AIRFLOW_DB_PASSWORD'], safe='') + '@airflow-db:5432/airflow')"
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__DAGS_FOLDER: /app/dags
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
@@ -106,7 +78,7 @@ services:
       AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
       AIRFLOW__API__WORKERS: "1"
       AIRFLOW__LOGGING__LOGGING_LEVEL: WARNING
-    # Interface acessível apenas localmente pela porta externa configurada.
+    # Interface acessível apenas localmente.
     ports:
       - "127.0.0.1:8081:8080"
     volumes:
@@ -119,10 +91,10 @@ services:
       postgres-etl:
         condition: service_healthy
 
-# O nome deste projeto mantém esses volumes separados dos anteriores.
-# Volumes nomeados guardam origem, DW, metadados e arquivos persistentes do Airflow.
+# Cada banco tem o seu volume. dados_etl_dw substitui o antigo destino_etl
+# (modelo anterior, com watermark), para o novo modelo começar limpo.
 volumes:
   origem:
-  destino_etl:
+  dados_etl_dw:
   metadados:
   airflow:

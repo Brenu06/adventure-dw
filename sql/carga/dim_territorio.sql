@@ -1,8 +1,29 @@
-INSERT INTO dw.dim_territory
-    (territory_id, territory_name, country_region, territory_group)
-SELECT territory_id, territory_name, country_region, territory_group
-FROM stage.territorio
-ON CONFLICT (territory_id) DO UPDATE SET
-    territory_name = EXCLUDED.territory_name,
-    country_region = EXCLUDED.country_region,
-    territory_group = EXCLUDED.territory_group;
+-- Carga da dim_territorio: stage_territorio -> dw.dim_territorio (SCD Tipo 1).
+SELECT pg_advisory_xact_lock(hashtext('carga:territorio'));
+SELECT dw.exigir(EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'territorio'),
+                 'Lote de território ausente na stage.');
+
+UPDATE dw.dim_territorio d SET ativo_origem = false, atualizado_em = now()
+FROM stage_territorio s
+WHERE s.operacao = 'D' AND s.territory_id = d.territorio_id AND d.ativo_origem;
+
+-- O membro 0 ("Não informado") não vem da origem e nunca é inativado.
+UPDATE dw.dim_territorio d SET ativo_origem = false, atualizado_em = now()
+WHERE d.territorio_id <> 0 AND d.ativo_origem AND NOT d.inferido
+  AND EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'territorio' AND versao_de IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM stage_territorio s WHERE s.territory_id = d.territorio_id);
+
+WITH gravadas AS (
+    INSERT INTO dw.dim_territorio AS d (territorio_id, nome, pais_codigo, grupo)
+    SELECT territory_id, name, country_region_code, grupo
+    FROM stage_territorio
+    WHERE operacao <> 'D'
+    ON CONFLICT (territorio_id) DO UPDATE
+        SET nome = EXCLUDED.nome, pais_codigo = EXCLUDED.pais_codigo, grupo = EXCLUDED.grupo,
+            ativo_origem = true, inferido = false, atualizado_em = now()
+        WHERE NOT d.ativo_origem OR d.inferido
+           OR (d.nome, d.pais_codigo, d.grupo)
+              IS DISTINCT FROM (EXCLUDED.nome, EXCLUDED.pais_codigo, EXCLUDED.grupo)
+    RETURNING 1
+)
+SELECT count(*)::integer AS linhas_gravadas FROM gravadas;

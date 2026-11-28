@@ -1,21 +1,21 @@
-INSERT INTO dw.dim_date
-    (date_key, full_date, year, quarter, month, month_name,
-     day, day_of_week, day_name, is_weekend)
-SELECT
-    EXTRACT(YEAR FROM d)::integer * 10000
-        + EXTRACT(MONTH FROM d)::integer * 100
-        + EXTRACT(DAY FROM d)::integer,
-    d,
-    EXTRACT(YEAR FROM d)::smallint,
-    EXTRACT(QUARTER FROM d)::smallint,
-    EXTRACT(MONTH FROM d)::smallint,
-    TO_CHAR(d, 'Month'),
-    EXTRACT(DAY FROM d)::smallint,
-    EXTRACT(ISODOW FROM d)::smallint,
-    TO_CHAR(d, 'Day'),
-    EXTRACT(ISODOW FROM d) >= 6
-FROM (
-    SELECT DISTINCT order_date AS d
-    FROM stage.pedido
-) datas
-ON CONFLICT (date_key) DO NOTHING;
+-- Carga da dim_data: cria os dias usados pelos pedidos da stage (pedido, vencimento, envio).
+-- Não tem checkpoint próprio: depende do lote de vendas e pode ser repetida sem efeito.
+SELECT pg_advisory_xact_lock(hashtext('carga:data'));
+
+WITH gravadas AS (
+    INSERT INTO dw.dim_data
+        (data_sk, data, ano, trimestre, mes, dia, dia_semana_iso, fim_de_semana, inicio_mes)
+    SELECT to_char(d, 'YYYYMMDD')::integer, d::date,
+           extract(year FROM d), extract(quarter FROM d), extract(month FROM d),
+           extract(day FROM d), extract(isodow FROM d), extract(isodow FROM d) IN (6, 7),
+           date_trunc('month', d)::date
+    FROM (
+        SELECT min(x) AS inicio, max(x) AS fim
+        FROM stage_pedido p, LATERAL (VALUES (p.order_date), (p.due_date), (p.ship_date)) v(x)
+        WHERE p.operacao <> 'D'
+    ) intervalo,
+    LATERAL generate_series(intervalo.inicio::timestamp, intervalo.fim::timestamp, interval '1 day') d
+    ON CONFLICT (data_sk) DO NOTHING
+    RETURNING 1
+)
+SELECT count(*)::integer AS linhas_gravadas FROM gravadas;

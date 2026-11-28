@@ -1,149 +1,116 @@
 # Data Warehouse AdventureWorks com Apache Airflow
 
-Data Warehouse em **PostgreSQL** no modelo **estrela (Star Schema)**, populado a partir do banco OLTP **AdventureWorks2016** hospedado no SQL Server. O ETL é incremental, usa uma área de stage separada e é orquestrado pelo **Apache Airflow 3** em tarefas paralelas.
-
-O projeto calcula dez indicadores de vendas diretamente por views SQL sobre a tabela fato e suas dimensões.
+Data Warehouse em **PostgreSQL** no modelo **estrela (Star Schema)**, populado a partir do banco OLTP **AdventureWorks2016 (SQL Server)** por um ETL **incremental com área de stage**, baseado em **Change Tracking**. O fluxo é orquestrado pelo **Apache Airflow 3** em blocos de tarefas paralelas e calcula dez indicadores de vendas em views SQL.
 
 ## Arquitetura
 
 ```text
-SQL Server
-AdventureWorks2016
-        |
-        | ETL incremental por ModifiedDate
-        v
+SQL Server (AdventureWorks2016 + Change Tracking + snapshot)
+   |  EXTRAÇÃO (Python): só chaves alteradas, 5 grupos, pool de 2 conexões
+   v
 PostgreSQL - adventureworks_etl
-stage + watermark
-        |
-        | Carga SQL
-        v
+   stage (lote + 6 tabelas) · etl.controle (checkpoints) · etl.carga (auditoria)
+   |  CARGA (SQL): SCD Tipo 1, chaves substitutas, membros inferidos
+   v
 PostgreSQL - adventureworks_dw
-modelo estrela + indicadores
+   1 fato + 6 dimensões  -->  vw_venda_expedida  -->  10 views de indicadores
 ```
 
-Os dados de controle do ETL e a área de stage ficam no banco `adventureworks_etl`. O modelo dimensional, a fato e as views dos indicadores ficam no banco `adventureworks_dw`. Os dois bancos estão no mesmo servidor PostgreSQL `postgres-etl`.
+A origem só é lida no bloco de extração, com consultas curtas por chave primária em isolamento *snapshot*, que não bloqueia quem grava. O trabalho pesado roda depois, no PostgreSQL. Os dados de controle do ETL e o modelo dimensional ficam em bancos separados do mesmo servidor (`postgres-etl`).
 
 ## Estrutura do repositório
 
 | Caminho | Conteúdo |
 |---|---|
-| `dags/adventureworks_preparacao.py` | DAG semanal responsável pela preparação dos bancos |
-| `dags/adventureworks_etl.py` | DAG diária `adventureworks_simples` com o fluxo incremental |
-| `etl/conexao.py` | Abstração das conexões com SQL Server e PostgreSQL |
-| `etl/extracao.py` | Extração incremental e gravação dos dados na stage |
-| `etl/preparacao.py` | Restauração da origem e criação do banco de DW |
-| `etl/etl.py` | Inicialização dos schemas, execução das cargas e coordenação curta |
-| `etl/indicadores.py` | Consulta das views dos indicadores |
-| `sql/dw.sql` | Modelo estrela no banco DW |
-| `sql/stage.sql` | Schemas e tabelas da área de stage |
-| `sql/carga/*.sql` | Cargas separadas das dimensões e da fato |
+| `dags/adventureworks_preparacao.py` | DAG semanal: restaura a origem, habilita o Change Tracking e cria as estruturas |
+| `dags/adventureworks_etl.py` | DAG diária `adventureworks_simples` (28 tarefas em 7 blocos) |
+| `etl/conexao.py` | Conexões a partir das Connections do Airflow (SQL Server, snapshot e PostgreSQL) |
+| `etl/extracao.py` | Grupos de extração, consultas de Change Tracking e gravação na stage |
+| `etl/etl.py` | Pré-condições da origem e carga stage → DW |
+| `etl/indicadores.py` | Leitura das views dos indicadores e da auditoria |
+| `etl/preparacao.py` | Restauração da origem, Change Tracking e criação das estruturas |
+| `sql/origem.sql` | SQL Server: habilita Change Tracking e snapshot |
+| `sql/stage.sql` · `sql/etl.sql` | Banco ETL: stage, checkpoints e auditoria |
+| `sql/dw.sql` | Banco DW: modelo estrela |
+| `sql/carga/*.sql` | Carga stage → DW: uma dimensão por arquivo e a fato |
 | `sql/qualidade/*.sql` | Validações executadas após a carga |
-| `sql/kpis.sql` | Dez views SQL dos indicadores |
-| `docs/modelo_estrela.puml` | Diagrama PlantUML do modelo estrela |
-| `docs/dicionario_dados.md` | Dicionário resumido do modelo |
-| `EXECUCAO.md` | Passo a passo para subir e executar o projeto |
-| `TESTE.md` | Roteiro operacional para testar a implementação |
+| `sql/preparacao/*.sql` | Verificações de estrutura no início da DAG |
+| `sql/kpis.sql` | View base e dez indicadores |
+| `sql/analises.sql` | Consultas de análise: margem por subcategoria, perfil de cliente, sazonalidade e dia da semana |
+| `docs/modelo_estrela.puml` | Diagrama do modelo estrela (PlantUML) |
+| `docs/dicionario_dados.md` | Dicionário de dados (DW, stage e controle) |
+| `EXECUCAO.md` | Passo a passo de execução |
+| `TESTE.md` | Roteiro de testes (local, fora do Git) |
 
 ## Modelo estrela
 
-Granularidade da fato: **uma linha de `Sales.SalesOrderDetail`**, ou seja, um item de um pedido de venda.
+Grão da fato `dw.fato_venda`: **um item de pedido de venda** (`Sales.SalesOrderDetail`), com chave primária `(pedido_id, item_id)`.
 
-A chave natural da fato é a combinação:
+Dimensões:
 
-```text
-(sales_order_id, sales_order_detail_id)
-```
+- `dim_data`: papel múltiplo (pedido, vencimento e envio);
+- `dim_produto`: subcategoria e categoria desnormalizadas, **custo padrão** e **preço de lista**;
+- `dim_cliente`: loja ou pessoa;
+- `dim_territorio`: território, país e grupo geográfico;
+- `dim_vendedor`: membro 0 para vendas sem vendedor (online);
+- `dim_canal`: revendedor ou online.
 
-Dimensões implementadas:
+Diagrama em [docs/modelo_estrela.puml](docs/modelo_estrela.puml) e detalhes em [docs/dicionario_dados.md](docs/dicionario_dados.md).
 
-- `dw.dim_date`;
-- `dw.dim_product`;
-- `dw.dim_customer`;
-- `dw.dim_salesperson`;
-- `dw.dim_territory`.
+## Carga incremental com stage
 
-O diagrama está disponível em [docs/modelo_estrela.puml](docs/modelo_estrela.puml). A explicação das tabelas e campos está em [docs/dicionario_dados.md](docs/dicionario_dados.md).
+1. `sql/origem.sql` habilita o **Change Tracking** nas dez tabelas de origem usadas.
+2. As tabelas são divididas em **cinco grupos** (produto, cliente, território, vendedor e vendas), cada um com o seu **checkpoint** em `etl.controle`.
+3. **Extração**: cada grupo lê `CHANGETABLE(CHANGES ..., checkpoint)` e grava na stage só as linhas alteradas, com a operação (`I`, `U` ou `D`). Mudanças indiretas também entram: alterar uma pessoa atualiza o cliente e o vendedor dela. Sem checkpoint, o grupo faz carga completa.
+4. **Carga**: um arquivo SQL por destino aplica a stage ao DW (upsert SCD Tipo 1, exclusões, chaves substitutas) em uma transação. Só depois do commit no DW o checkpoint do grupo avança. Se algo falhar, a execução seguinte relê as mesmas mudanças sem duplicar dados.
+5. **Membros inferidos**: se uma venda chega antes da sua dimensão, a carga da fato cria a linha da dimensão marcada como `inferido`, e a próxima carga da dimensão a completa.
+6. A origem tem uma identidade (`DWSourceEpoch`): se o banco for restaurado de novo, o ETL recusa aplicar checkpoints antigos.
 
-## Carga incremental
+## DAGs
 
-A carga incremental usa `ModifiedDate` como marca temporal:
+`adventureworks_preparacao` (domingo, 19h de Brasília): `origem.restaurar_origem` → `origem.habilitar_change_tracking`, em paralelo com `destino.criar_estruturas`.
 
-1. `stage.etl_watermark` guarda o último valor já processado da fonte.
-2. A extração consulta somente linhas cuja `SalesOrderDetail.ModifiedDate` ou `SalesOrderHeader.ModifiedDate` seja posterior ao watermark.
-3. Os dados extraídos são organizados e gravados na stage.
-4. Dimensões e fato são carregadas por upsert, evitando duplicidade.
-5. Após a carga da fato, o watermark é atualizado com a maior data modificada processada.
-6. Na execução seguinte sem alterações, a extração retorna zero linhas e a stage fica vazia.
-
-O processo não usa Change Tracking do SQL Server. A rastreabilidade incremental é feita pelo watermark e pelos campos `ModifiedDate` da origem.
-
-## DAG de preparação
-
-A DAG `adventureworks_preparacao` possui três tarefas:
-
-- `restaurar_origem`: verifica ou restaura o AdventureWorks2016 no SQL Server;
-- `criar_banco_dw`: cria o banco `adventureworks_dw`;
-- `criar_estruturas`: cria os schemas de stage e DW.
-
-A DAG possui agendamento semanal para domingo às 19h no horário de Brasília.
-
-## DAG do ETL
-
-A DAG `adventureworks_simples` possui blocos simples para facilitar sua explicação:
+`adventureworks_simples` (diária, 21h de Brasília), em sete blocos:
 
 ```text
-preparacao
-    |
-extracao_para_stage
-    |
-5 dimensoes em paralelo
-    |
-carga_da_fato
-    |
-3 validacoes em paralelo + 10 indicadores em paralelo
-    |
-gerar_evidencias
+preparacao (3) -> extracao (5, pool origem_sqlserver) -> dimensoes (5) -> fato (1)
+   -> qualidade (3) -> indicadores (10) -> gerar_evidencias
 ```
 
-O limite `max_active_tasks=4` controla o número máximo de tarefas executadas em paralelo.
+Cada dimensão começa assim que a sua extração termina; a fato espera todas as dimensões. Os dez indicadores rodam em tarefas separadas e o resultado, com a auditoria da carga, vai para um JSON em `$AIRFLOW_HOME/saidas/<execucao_id>/`. O limite `max_active_tasks=4` controla o paralelismo.
 
 ## Senhas e Connections
 
-O código não contém senhas fixas nas DAGs. Os dados de conexão são obtidos pelo Airflow pelas Connections:
-
-- `adventureworks_source`, tipo Microsoft SQL Server;
-- `adventureworks_etl`, tipo Postgres.
-
-O `.env`, que não deve ser publicado, fornece as configurações usadas pelo Docker Compose e pela inicialização do Airflow.
+O código não contém senhas: usa apenas os IDs das Connections `adventureworks_source` (Microsoft SQL Server) e `adventureworks_etl` (Postgres), cadastradas manualmente em **Admin → Connections**. O `.env`, fora do Git, serve só para o Docker Compose criar os bancos e o login do Airflow.
 
 ## Indicadores
 
-| Nº | Indicador | View |
-|---|---|---|
-| 1 | Receita líquida mensal | `dw.kpi_receita_liquida_mensal` |
-| 2 | Ticket médio por pedido | `dw.kpi_ticket_medio` |
-| 3 | Quantidade de pedidos por território | `dw.kpi_pedidos_por_territorio` |
-| 4 | Margem estimada por categoria | `dw.kpi_margem_por_categoria` |
-| 5 | Desconto médio por produto | `dw.kpi_desconto_medio_por_produto` |
-| 6 | Unidades vendidas por produto | `dw.kpi_unidades_por_produto` |
-| 7 | Participação da receita por categoria | `dw.kpi_participacao_por_categoria` |
-| 8 | Crescimento mensal da receita | `dw.kpi_crescimento_mensal` |
-| 9 | Receita por vendedor | `dw.kpi_receita_por_vendedor` |
-| 10 | Taxa de desconto sobre a receita bruta | `dw.kpi_taxa_de_desconto` |
+Todos partem de `dw.vw_venda_expedida` (itens de pedidos expedidos, `status = 5`). "Receita" é a receita líquida, após descontos, sem impostos e frete.
+
+| Nº | Indicador | View | O que mede |
+|---|---|---|---|
+| 1 | Margem bruta estimada | `dw.kpi_01_margem_bruta` | Receita − custo padrão × quantidade, em valor e % |
+| 2 | Variação anual (YoY) e acumulado no ano | `dw.kpi_02_variacao_anual` | Cada mês contra o mesmo mês do ano anterior, com YTD |
+| 3 | Receita por território | `dw.kpi_03_receita_por_territorio` | Receita, pedidos e participação de cada território |
+| 4 | Ranking de vendedores | `dw.kpi_04_ranking_vendedores` | Posição, receita, pedidos, clientes atendidos e participação |
+| 5 | Top 10 produtos | `dw.kpi_05_top_produtos` | Produtos de maior receita, com margem e participação |
+| 6 | Concentração de receita (Pareto) | `dw.kpi_06_concentracao_clientes` | Fatia da receita gerada pelos 20% maiores clientes |
+| 7 | Taxa de recompra | `dw.kpi_07_recompra` | % de clientes com 2 ou mais pedidos e pedidos por cliente |
+| 8 | Tamanho do pedido por canal | `dw.kpi_08_tamanho_pedido` | Itens e unidades por pedido (online, revendedor e total) |
+| 9 | Prazo de envio por canal | `dw.kpi_09_prazo_envio` | Dias entre pedido e envio: média, mínimo e máximo |
+| 10 | Cobertura do portfólio | `dw.kpi_10_cobertura_portfolio` | % dos produtos do catálogo com ao menos uma venda, por categoria |
+
+A margem usa o custo padrão **atual** do produto (dimensão SCD Tipo 1), por isso é uma estimativa e não o custo histórico de cada venda.
+
+O KPI 2 considera só **meses completos**: o mês inteiro precisa estar entre a primeira e a última data de pedido, e nenhum canal pode ter parado de vender antes dele. No AdventureWorks isso exclui maio de 2011 (dados começam em 31/05) e junho de 2014 (o canal revendedor para em 01/05/2014), que distorceriam a comparação anual.
 
 ## Como executar
 
-Consulte [EXECUCAO.md](EXECUCAO.md) para o procedimento completo.
-
-Resumo:
+Veja [EXECUCAO.md](EXECUCAO.md). Resumo:
 
 ```powershell
 python baixar_backup.py
-docker compose --profile airflow up -d --build --wait
+docker compose up -d --build --wait   # http://localhost:8081
 ```
 
-Depois, cadastre as duas Connections no Airflow, execute uma vez a DAG `adventureworks_preparacao` e dispare ou agende a DAG `adventureworks_simples`.
-
-## Testes
-
-Para o roteiro completo de validação da instalação, das DAGs, dos bancos, da carga completa e da carga incremental, consulte [TESTE.md](TESTE.md).
+Depois, cadastre as duas Connections no Airflow, dispare a DAG `adventureworks_preparacao` uma vez e ative a DAG `adventureworks_simples`.

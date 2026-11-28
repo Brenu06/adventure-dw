@@ -1,15 +1,20 @@
-"""Interfaces publicas do ETL."""
+"""Interfaces públicas do ETL usadas pelas DAGs."""
 
-from .etl import executar_sql, init, kpi, run
-from .extracao import extrair
-from .preparacao import preparar_origem, preparar_postgres
+from .etl import CARGAS, carregar, verificar_origem
+from .extracao import GRUPOS, extrair
+from .indicadores import INDICADORES, auditoria, kpi
+from .preparacao import criar_estruturas, preparar_origem, restaurar_origem
 
 __all__ = [
-    "init",
-    "executar_sql",
+    "CARGAS",
+    "GRUPOS",
+    "INDICADORES",
+    "auditoria",
+    "carregar",
+    "criar_estruturas",
     "extrair",
     "kpi",
-    "run",
     "preparar_origem",
-    "preparar_postgres",
+    "restaurar_origem",
+    "verificar_origem",
 ]

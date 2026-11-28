@@ -1,59 +1,79 @@
-"""Coordenacao curta da carga AdventureWorks."""
+"""Coordenação do ETL: pré-condições e carga stage (banco ETL) -> modelo estrela (banco DW)."""
 
 from pathlib import Path
 
-try:
-    from .conexao import target_connection
-    from .extracao import extrair
-    from .indicadores import kpi
-except ImportError:
-    from conexao import target_connection
-    from extracao import extrair
-    from indicadores import kpi
+from .conexao import BANCO_DW, BANCO_ETL, postgres, snapshot
+from .extracao import GRUPOS, checkpoint, estado
+
+SQL = Path(__file__).resolve().parent.parent / "sql"
+
+# Cada carga: grupo do checkpoint (None = sem checkpoint próprio) e tabelas da stage lidas.
+CARGAS = {
+    "dim_produto": ("produto", ("produto",)),
+    "dim_cliente": ("cliente", ("cliente",)),
+    "dim_territorio": ("territorio", ("territorio",)),
+    "dim_vendedor": ("vendedor", ("vendedor",)),
+    "dim_data": (None, ("pedido",)),
+    "fato_venda": ("vendas", ("pedido", "item")),
+}
 
 
-ROOT = Path(__file__).resolve().parent.parent
-SQL = ROOT / "sql"
+def verificar_origem():
+    """Somente leitura: Change Tracking habilitado e checkpoints ainda válidos."""
+    with postgres(BANCO_ETL) as conn:
+        estados = {g: checkpoint(conn, g) for g in GRUPOS}
+    resultado = {}
+    with snapshot() as cur:
+        for grupo, state in estados.items():
+            fonte = estado(
+                cur,
+                grupo,
+                state["versao"] if state else None,
+                state["identidade_origem"] if state else None,
+            )
+            resultado[grupo] = {
+                "checkpoint": state["versao"] if state else None,
+                "versao_origem": fonte["versao"],
+            }
+    return {"pronto": True, "grupos": resultado}
 
 
-def executar_sql(relativo, target_config=None, database=None):
-    texto = (SQL / relativo).read_text(encoding="utf-8")
-    with target_connection(target_config, database) as target, target.transaction():
-        target.execute(texto)
-
-
-def init(etl_config=None, dw_config=None):
-    executar_sql("stage.sql", etl_config, "adventureworks_etl")
-    executar_sql("stage.sql", dw_config, "adventureworks_dw")
-    executar_sql("dw.sql", dw_config, "adventureworks_dw")
-    executar_sql("kpis.sql", dw_config, "adventureworks_dw")
-    return {"estrutura": "pronta"}
-
-
-def run():
-    extracao = extrair()
-    if extracao["linhas"] == 0:
-        return extracao
-
-    cargas = (
-        "carga/dim_produto.sql",
-        "carga/dim_cliente.sql",
-        "carga/dim_territorio.sql",
-        "carga/dim_vendedor.sql",
-        "carga/dim_data.sql",
-        "carga/fato_venda.sql",
+def _copiar_stage(etl, dw, tabela):
+    """Copia uma tabela da stage para uma tabela temporária da transação no DW."""
+    colunas = etl.execute(
+        """SELECT quote_ident(attname) || ' ' || format_type(atttypid, atttypmod)
+           FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped
+           ORDER BY attnum""",
+        (f"stage.{tabela}",),
+    ).fetchall()
+    dw.execute(
+        f"CREATE TEMP TABLE stage_{tabela} ({', '.join(c[0] for c in colunas)}) ON COMMIT DROP"
     )
-    for carga in cargas:
-        executar_sql(carga)
-
-    for qualidade in (
-        "qualidade/cabecalhos.sql",
-        "qualidade/datas.sql",
-        "qualidade/checkpoints.sql",
-    ):
-        executar_sql(qualidade)
-    return extracao
+    with etl.cursor() as saida, dw.cursor() as entrada:
+        with saida.copy(f"COPY stage.{tabela} TO STDOUT") as leitura, entrada.copy(
+            f"COPY stage_{tabela} FROM STDIN"
+        ) as escrita:
+            for bloco in leitura:
+                escrita.write(bloco)
+    dw.execute(f"ANALYZE stage_{tabela}")
 
 
-if __name__ == "__main__":
-    print(run())
+def carregar(carga):
+    """Stage -> DW em uma transação. Repetir é seguro: a carga é idempotente."""
+    grupo, tabelas = CARGAS[carga]
+    with postgres(BANCO_ETL) as etl, postgres(BANCO_DW) as dw:
+        with dw.transaction():
+            for tabela in ("lote", *tabelas):
+                _copiar_stage(etl, dw, tabela)
+            cur = dw.execute((SQL / "carga" / f"{carga}.sql").read_text(encoding="utf-8"))
+            # O último comando do arquivo informa as linhas gravadas.
+            gravadas = None
+            while True:
+                if cur.description:
+                    gravadas = cur.fetchone()[0]
+                if not cur.nextset():
+                    break
+        # Só depois do commit no DW o checkpoint do grupo avança no banco ETL.
+        if grupo:
+            etl.execute("SELECT etl.registrar_carga(%s, %s)", (grupo, gravadas))
+    return {"carga": carga, "linhas_gravadas": gravadas}

@@ -1,61 +1,81 @@
-"""Preparação inicial da origem e dos bancos PostgreSQL."""
+"""Preparação explícita: restaura a origem, habilita o Change Tracking e cria as estruturas.
 
-import psycopg
+Estas funções alteram a origem ou os bancos e por isso só rodam na DAG de preparação.
+Todas podem ser repetidas sem alterar dados já carregados.
+"""
 
-try:
-    from .conexao import source_connection, target_connection
-except ImportError:
-    from conexao import source_connection, target_connection
+from pathlib import Path
+import re
+
+import pymssql
+
+from .conexao import BANCO_DW, BANCO_ETL, nome_banco_origem, origem, postgres
+
+SQL = Path(__file__).resolve().parent.parent / "sql"
+BACKUP = "/var/opt/mssql/backup/AdventureWorks2016.bak"
 
 
-def preparar_origem(source_config=None):
-    with source_connection(source_config) as source:
-        cursor = source.cursor()
-        cursor.execute(
-            "SELECT 1 FROM sys.databases WHERE name = 'AdventureWorks2016'"
+def restaurar_origem():
+    """Restaura o backup só se o banco ainda não existir (nunca usa REPLACE)."""
+    nome = nome_banco_origem()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,60}", nome or ""):
+        raise ValueError("Nome de banco de origem inválido.")
+    conn = origem("master")
+    try:
+        cur = conn.cursor(as_dict=True)
+        cur.execute("SELECT DB_ID(%s) id", (nome,))
+        if cur.fetchone()["id"] is not None:
+            return {"restauracao": "ignorada", "motivo": "banco já existente"}
+        cur.execute("RESTORE FILELISTONLY FROM DISK=%s", (BACKUP,))
+        arquivos = list(cur.fetchall())
+        if len(arquivos) != 2 or {a["Type"] for a in arquivos} != {"D", "L"}:
+            raise RuntimeError("Backup diferente do esperado; restauração não iniciada.")
+        parametros = [BACKUP]
+        for arquivo in arquivos:
+            sufixo = ".mdf" if arquivo["Type"] == "D" else "_log.ldf"
+            parametros += [arquivo["LogicalName"], f"/var/opt/mssql/data/{nome}{sufixo}"]
+        cur.execute(
+            f"RESTORE DATABASE [{nome}] FROM DISK=%s WITH MOVE %s TO %s, MOVE %s TO %s",
+            tuple(parametros),
         )
-        if cursor.fetchone():
-            return {"restauracao": "banco ja existente"}
-
-        cursor.execute(
-            "RESTORE DATABASE [AdventureWorks2016] "
-            "FROM DISK = '/var/opt/mssql/backup/AdventureWorks2016.bak'"
-        )
-        while cursor.nextset():
+        while cur.nextset():
             pass
-        source.commit()
-        return {"restauracao": "concluida"}
+    except pymssql.Error:
+        raise RuntimeError(
+            "Restauração falhou; confira backup, permissões e espaço disponível."
+        ) from None
+    finally:
+        conn.close()
+    return {"restauracao": "concluida", "banco": nome}
 
 
-def preparar_postgres(etl_config=None):
-    from psycopg.rows import dict_row
+def preparar_origem():
+    """Habilita Change Tracking e isolamento snapshot na origem (sql/origem.sql)."""
+    conn = origem()
+    try:
+        cur = conn.cursor()
+        cur.execute((SQL / "origem.sql").read_text(encoding="utf-8"))
+        while cur.nextset():
+            pass
+    except pymssql.Error:
+        raise RuntimeError(
+            "Preparação da origem falhou; confira banco, tabelas e permissões."
+        ) from None
+    finally:
+        conn.close()
+    return {"change_tracking": "habilitado"}
 
-    if etl_config is not None:
-        connection = target_connection(etl_config)
-    else:
-        connection = target_connection()
 
-    with connection as target:
-        target.execute("SELECT 1")
-
-    host = etl_config.host if etl_config is not None else None
-    port = etl_config.port if etl_config is not None else None
-    login = etl_config.login if etl_config is not None else None
-    password = etl_config.password if etl_config is not None else None
-
-    if etl_config is not None:
-        with psycopg.connect(
-            host=host,
-            port=port,
-            dbname="postgres",
-            user=login,
-            password=password,
-            autocommit=True,
-        ) as postgres:
-            with postgres.cursor() as cursor:
-                cursor.execute(
-                    "SELECT 1 FROM pg_database WHERE datname = 'adventureworks_dw'"
-                )
-                if cursor.fetchone() is None:
-                    cursor.execute("CREATE DATABASE adventureworks_dw")
-    return {"banco_dw": "pronto"}
+def criar_estruturas():
+    """Cria o banco DW e as estruturas: stage e controle no ETL; modelo estrela e KPIs no DW."""
+    with postgres(BANCO_ETL) as conn:
+        if not conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (BANCO_DW,)).fetchone():
+            conn.execute(f"CREATE DATABASE {BANCO_DW}")
+    for database, arquivos in (
+        (BANCO_ETL, ("stage.sql", "etl.sql")),
+        (BANCO_DW, ("dw.sql", "kpis.sql")),
+    ):
+        with postgres(database) as conn, conn.transaction():
+            for arquivo in arquivos:
+                conn.execute((SQL / arquivo).read_text(encoding="utf-8"))
+    return {"estrutura": "pronta"}

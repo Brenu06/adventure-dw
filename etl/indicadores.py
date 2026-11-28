@@ -1,50 +1,56 @@
-"""Consulta os indicadores definidos em SQL."""
+"""Leitura dos dez indicadores (views de sql/kpis.sql) e da auditoria da execução."""
 
+from datetime import date, datetime
 from decimal import Decimal
-from pathlib import Path
+import json
+from uuid import UUID
 
-try:
-    from .conexao import target_connection
-except ImportError:
-    from conexao import target_connection
+from psycopg.rows import dict_row
 
+from .conexao import BANCO_DW, BANCO_ETL, postgres
 
-ROOT = Path(__file__).resolve().parent.parent
-KPI_FILE = ROOT / "sql" / "kpis.sql"
-
-VIEWS = (
-    "kpi_receita_liquida_mensal",
-    "kpi_ticket_medio",
-    "kpi_pedidos_por_territorio",
-    "kpi_margem_por_categoria",
-    "kpi_desconto_medio_por_produto",
-    "kpi_unidades_por_produto",
-    "kpi_participacao_por_categoria",
-    "kpi_crescimento_mensal",
-    "kpi_receita_por_vendedor",
-    "kpi_taxa_de_desconto",
-)
+# View -> ordenação usada na leitura (as views não garantem ordem por si só).
+INDICADORES = {
+    "kpi_01_margem_bruta": "",
+    "kpi_02_variacao_anual": "ORDER BY ano, mes",
+    "kpi_03_receita_por_territorio": "ORDER BY receita_um DESC",
+    "kpi_04_ranking_vendedores": "ORDER BY posicao, vendedor",
+    "kpi_05_top_produtos": "ORDER BY posicao, produto",
+    "kpi_06_concentracao_clientes": "",
+    "kpi_07_recompra": "",
+    "kpi_08_tamanho_pedido": "ORDER BY canal",
+    "kpi_09_prazo_envio": "ORDER BY canal",
+    "kpi_10_cobertura_portfolio": "ORDER BY categoria",
+}
 
 
+# Decimal vira texto no JSON para preservar a precisão; datas usam o formato ISO.
 def _json_value(value):
-    if isinstance(value, Decimal):
-        return float(value)
-    if hasattr(value, "isoformat"):
+    if isinstance(value, (Decimal, UUID)):
+        return str(value)
+    if isinstance(value, (date, datetime)):
         return value.isoformat()
-    return value
+    raise TypeError(f"Tipo não serializável: {type(value).__name__}")
 
 
-def _criar_views(target):
-    target.execute(KPI_FILE.read_text(encoding="utf-8"))
+def _serializavel(dados):
+    return json.loads(json.dumps(dados, default=_json_value, ensure_ascii=False))
 
 
-def kpi(nome, target_config=None, database=None):
-    if nome not in VIEWS:
+def kpi(nome):
+    """Linhas de um indicador, já serializáveis (o resultado vai para o XCom)."""
+    if nome not in INDICADORES:
         raise ValueError(f"Indicador desconhecido: {nome}")
-    with target_connection(target_config, database) as target:
-        _criar_views(target)
-        rows = target.execute(f"SELECT * FROM dw.{nome}")
-        return [
-            {chave: _json_value(valor) for chave, valor in row.items()}
-            for row in rows
-        ]
+    with postgres(BANCO_DW) as dw, dw.cursor(row_factory=dict_row) as cur:
+        cur.execute(f"SELECT * FROM dw.{nome} {INDICADORES[nome]}")
+        return _serializavel(cur.fetchall())
+
+
+def auditoria(execucao_id):
+    """Linhas de etl.carga gravadas nesta execução (uma por grupo)."""
+    with postgres(BANCO_ETL) as etl, etl.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT * FROM etl.carga WHERE execucao_id = %s ORDER BY grupo",
+            (UUID(str(execucao_id)),),
+        )
+        return _serializavel(cur.fetchall())

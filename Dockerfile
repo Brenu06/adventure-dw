@@ -1,15 +1,4 @@
-# Uma imagem pequena para CLI e outra com o Airflow, usando o mesmo código.
-FROM python:3.12-slim-bookworm AS cli
-WORKDIR /app
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
-COPY etl ./etl
-COPY sql ./sql
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-ENTRYPOINT ["python", "etl/etl.py"]
-CMD ["run"]
-
-FROM apache/airflow:3.3.2-python3.12 AS airflow
+FROM apache/airflow:3.3.2-python3.12
 WORKDIR /app
 COPY --chown=airflow:root requirements.txt ./
 # Os providers disponibilizam os tipos Microsoft SQL Server e Postgres na interface.
@@ -20,5 +9,6 @@ COPY --chown=airflow:root etl ./etl
 COPY --chown=airflow:root iniciar_airflow.py ./
 COPY --chown=airflow:root sql ./sql
 COPY --chown=airflow:root dags ./dags
+# /app no PYTHONPATH: as DAGs importam o pacote etl (etl/__init__.py).
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 CMD ["python", "/app/iniciar_airflow.py"]

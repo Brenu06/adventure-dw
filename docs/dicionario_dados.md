@@ -1,51 +1,137 @@
-# Dicionário resumido do Data Warehouse
+# Dicionário de dados
 
-## Granularidade
+O esquema `dw` fica no banco `adventureworks_dw`; os esquemas `stage` e `etl`, no banco `adventureworks_etl`. Os dois bancos estão no servidor `postgres-etl`.
 
-Cada registro de `dw.fact_sales` representa uma linha de
-`Sales.SalesOrderDetail`. A chave natural é
-`(sales_order_id, sales_order_detail_id)`.
+Modelo estrela com uma fato (`fato_venda`) e seis dimensões. Todas as dimensões usam SCD Tipo 1 (sobrescrita), chave substituta (`*_sk`) e chave natural da origem (`*_id`). Produto, cliente, território e vendedor têm ainda:
 
-## Dimensões
+- `ativo_origem`: falso quando o registro foi excluído na origem (a linha é mantida para preservar as FKs da fato);
+- `inferido`: verdadeiro quando a linha foi criada pela carga da fato antes de a dimensão chegar; a próxima carga da dimensão a completa;
+- `atualizado_em`: data e hora da última gravação.
 
-| Dimensão | Finalidade |
+## dw.fato_venda
+
+Grão: **um item de pedido de venda** (`Sales.SalesOrderDetail`). Chave primária: `(pedido_id, item_id)`.
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| pedido_id | integer | Número do pedido (dimensão degenerada) | SalesOrderHeader.SalesOrderID |
+| item_id | integer | Número do item no pedido | SalesOrderDetail.SalesOrderDetailID |
+| data_pedido_sk | integer | FK `dim_data`: data do pedido | SalesOrderHeader.OrderDate |
+| data_vencimento_sk | integer | FK `dim_data`: data de vencimento | SalesOrderHeader.DueDate |
+| data_envio_sk | integer (nulo) | FK `dim_data`: data de envio | SalesOrderHeader.ShipDate |
+| produto_sk | bigint | FK `dim_produto` | SalesOrderDetail.ProductID |
+| cliente_sk | bigint | FK `dim_cliente` | SalesOrderHeader.CustomerID |
+| territorio_sk | bigint | FK `dim_territorio` (0 = não informado) | SalesOrderHeader.TerritoryID |
+| vendedor_sk | bigint | FK `dim_vendedor` (0 = sem vendedor) | SalesOrderHeader.SalesPersonID |
+| canal_sk | smallint | FK `dim_canal` (0 revendedor, 1 online) | SalesOrderHeader.OnlineOrderFlag |
+| status | smallint | Situação do pedido (1 a 6; 5 = expedido) | SalesOrderHeader.Status |
+| quantidade | integer | Unidades vendidas no item | SalesOrderDetail.OrderQty |
+| preco_unitario | numeric(19,4) | Preço unitário de venda | SalesOrderDetail.UnitPrice |
+| taxa_desconto | numeric(9,4) | Desconto unitário (0 a 1) | SalesOrderDetail.UnitPriceDiscount |
+| receita_liquida | numeric(28,8) | Receita após desconto | SalesOrderDetail.LineTotal |
+| receita_bruta | numeric (gerada) | `quantidade * preco_unitario` | calculada |
+| valor_desconto | numeric (gerada) | `receita_bruta - receita_liquida` | calculada |
+| versao_origem | bigint | Versão do Change Tracking que gravou a linha | ETL |
+| carregado_em | timestamptz | Data e hora da última gravação | ETL |
+
+## dw.dim_data
+
+Dimensão de papel múltiplo (pedido, vencimento e envio), gerada para todo o intervalo de datas dos pedidos.
+
+| Coluna | Tipo | Descrição |
+|---|---|---|
+| data_sk | integer | Chave no formato AAAAMMDD |
+| data | date | Data do calendário |
+| ano, trimestre, mes, dia | smallint | Partes da data |
+| dia_semana_iso | smallint | 1 = segunda … 7 = domingo |
+| fim_de_semana | boolean | Sábado ou domingo |
+| inicio_mes | date | Primeiro dia do mês |
+
+## dw.dim_produto
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| produto_sk | bigint | Chave substituta | identidade |
+| produto_id | integer | Chave natural | Product.ProductID |
+| nome | text | Nome do produto | Product.Name |
+| numero_produto | text | Código comercial | Product.ProductNumber |
+| cor | text (nulo) | Cor | Product.Color |
+| custo_padrao | numeric(19,4) | Custo padrão atual (base da margem estimada) | Product.StandardCost |
+| preco_lista | numeric(19,4) | Preço de lista atual | Product.ListPrice |
+| subcategoria | text | Subcategoria (desnormalizada) | ProductSubcategory.Name |
+| categoria | text | Categoria (desnormalizada) | ProductCategory.Name |
+| ativo_origem, inferido, atualizado_em | — | Controle do ETL | ETL |
+
+## dw.dim_cliente
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| cliente_sk | bigint | Chave substituta | identidade |
+| cliente_id | integer | Chave natural | Customer.CustomerID |
+| nome | text | Nome da loja ou da pessoa | Store.Name / Person.* |
+| tipo | text | `Loja`, `Pessoa` ou `Não informado` | Customer.StoreID / PersonID |
+| ativo_origem, inferido, atualizado_em | — | Controle do ETL | ETL |
+
+## dw.dim_territorio
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| territorio_sk | bigint | Chave substituta (0 = não informado) | identidade |
+| territorio_id | integer | Chave natural | SalesTerritory.TerritoryID |
+| nome | text | Nome do território | SalesTerritory.Name |
+| pais_codigo | text | Código do país | SalesTerritory.CountryRegionCode |
+| grupo | text | Grupo geográfico | SalesTerritory.Group |
+| ativo_origem, inferido, atualizado_em | — | Controle do ETL | ETL |
+
+## dw.dim_vendedor
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| vendedor_sk | bigint | Chave substituta (0 = sem vendedor, vendas online) | identidade |
+| vendedor_id | integer | Chave natural | SalesPerson.BusinessEntityID |
+| nome | text | Nome completo | Person.FirstName/MiddleName/LastName |
+| ativo_origem, inferido, atualizado_em | — | Controle do ETL | ETL |
+
+## dw.dim_canal
+
+| Coluna | Tipo | Descrição |
+|---|---|---|
+| canal_sk | smallint | 0 = Revendedor, 1 = Online |
+| nome | text | Nome do canal |
+
+## Views analíticas (`sql/kpis.sql`)
+
+| View | Descrição |
 |---|---|
-| `dim_date` | Permite análises por dia, mês, trimestre e ano. |
-| `dim_product` | Descreve produto, categoria, subcategoria e preços. |
-| `dim_customer` | Identifica o cliente e seu tipo: pessoa ou loja. |
-| `dim_salesperson` | Identifica o vendedor associado ao pedido. |
-| `dim_territory` | Permite análises por território e país. |
+| dw.vw_venda_expedida | Base dos indicadores: itens com `status = 5`, datas do pedido e do envio e `custo_estimado = quantidade * custo_padrao` |
+| dw.kpi_01_margem_bruta | Custo estimado, margem bruta e margem % |
+| dw.kpi_02_variacao_anual | Receita mensal, acumulado no ano e variação contra o mesmo mês do ano anterior (só meses completos) |
+| dw.kpi_03_receita_por_territorio | Receita, pedidos e participação por território |
+| dw.kpi_04_ranking_vendedores | Ranking de vendedores por receita |
+| dw.kpi_05_top_produtos | Dez produtos de maior receita |
+| dw.kpi_06_concentracao_clientes | Participação dos 20% maiores clientes na receita |
+| dw.kpi_07_recompra | Clientes recorrentes, taxa de recompra e pedidos por cliente |
+| dw.kpi_08_tamanho_pedido | Itens e unidades por pedido, por canal |
+| dw.kpi_09_prazo_envio | Dias entre pedido e envio, por canal |
+| dw.kpi_10_cobertura_portfolio | % do catálogo com venda, por categoria |
 
-## Fato `fact_sales`
+## Banco ETL: esquema `stage`
 
-| Campo | Descrição |
+Recebe da origem só os registros alterados, com os nomes de colunas do OLTP. Cada tabela é substituída a cada extração do seu grupo. `operacao`: `I` inserido, `U` alterado ou afetado por tabela relacionada, `D` excluído.
+
+| Tabela | Grupo | Origem | Colunas |
+|---|---|---|---|
+| stage.produto | produto | Product + ProductSubcategory + ProductCategory | operacao, product_id, name, product_number, color, standard_cost, list_price, subcategoria, categoria |
+| stage.cliente | cliente | Customer + Person + Store | operacao, customer_id, person_id, store_id, first_name, middle_name, last_name, store_name |
+| stage.territorio | territorio | SalesTerritory | operacao, territory_id, name, country_region_code, grupo |
+| stage.vendedor | vendedor | SalesPerson + Person | operacao, business_entity_id, first_name, middle_name, last_name |
+| stage.pedido | vendas | SalesOrderHeader | operacao, sales_order_id, order_date, due_date, ship_date, customer_id, territory_id, sales_person_id, online_order_flag, status |
+| stage.item | vendas | SalesOrderDetail | operacao, sales_order_id, sales_order_detail_id, product_id, order_qty, unit_price, unit_price_discount, line_total |
+| stage.lote | — | — | grupo, execucao_id, versao_de (nulo = carga completa), versao_ate, identidade_origem, linhas, extraido_em |
+
+## Banco ETL: esquema `etl`
+
+| Tabela | Finalidade |
 |---|---|
-| `order_qty` | Quantidade vendida na linha. |
-| `unit_price` | Preço unitário. |
-| `gross_amount` | Quantidade multiplicada pelo preço unitário. |
-| `discount_amount` | Valor do desconto aplicado. |
-| `net_amount` | Valor após o desconto. |
-| `tax_amount` | Imposto informado no cabeçalho do pedido. |
-| `freight_amount` | Frete informado no cabeçalho do pedido. |
-| `total_due` | Total devido do pedido. |
-| `modified_at` | Última alteração identificada na origem. |
-
-## Controle incremental
-
-`dw.etl_watermark` guarda o último `ModifiedDate` processado. A próxima
-execução consulta somente registros posteriores a esse valor e usa `UPSERT`
-para atualizar registros já existentes sem duplicá-los.
-
-## Tabelas da stage
-
-Os dados extraídos ficam temporariamente no schema `stage` antes de serem
-carregados nas dimensões e na fato:
-
-| Stage | Conteúdo |
-|---|---|
-| `stage.produto` | Dados alterados de produto. |
-| `stage.cliente` | Dados alterados de cliente. |
-| `stage.territorio` | Dados alterados de território. |
-| `stage.vendedor` | Dados alterados de vendedor. |
-| `stage.pedido` | Cabeçalho dos pedidos alterados. |
-| `stage.item` | Linhas dos pedidos alteradas. |
+| etl.controle | Checkpoint por grupo: última versão do Change Tracking aplicada ao DW, identidade da origem e execução |
+| etl.carga | Auditoria por execução e grupo: modo (completa ou incremental), faixa de versões, linhas na stage e linhas gravadas |

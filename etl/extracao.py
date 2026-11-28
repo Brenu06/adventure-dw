@@ -1,189 +1,252 @@
-"""Extrai alterações do SQL Server e grava somente na area stage."""
+"""Extração incremental: origem (Change Tracking) -> stage no banco ETL.
 
-try:
-    from .conexao import source_connection, target_connection
-except ImportError:
-    from conexao import source_connection, target_connection
+É a única parte do pipeline que acessa o banco de produção. Cada grupo lê só as
+chaves alteradas desde o seu checkpoint, por chave primária e dentro de um
+snapshot, e grava as linhas no formato da stage. Regras de negócio ficam na carga.
+"""
+
+from uuid import UUID
+
+from psycopg.rows import dict_row
+
+from .conexao import BANCO_ETL, postgres, snapshot
+
+# Cada grupo tem: as tabelas monitoradas, as chaves afetadas (carga completa ou
+# incremental) e a consulta que monta cada tabela da stage. %(versao)s é o
+# checkpoint do grupo. Chave sem linha na origem (LEFT JOIN nulo) = exclusão ('D').
+GRUPOS = {
+    "produto": {
+        "tabelas": ("Production.Product", "Production.ProductSubcategory", "Production.ProductCategory"),
+        "chaves": [(
+            "chaves", "id",
+            "SELECT ProductID id, 'I' op FROM Production.Product",
+            """SELECT ct.ProductID id, ct.SYS_CHANGE_OPERATION op
+               FROM CHANGETABLE(CHANGES Production.Product, %(versao)s) ct
+               UNION ALL
+               SELECT p.ProductID, 'U' FROM Production.Product p
+               JOIN CHANGETABLE(CHANGES Production.ProductSubcategory, %(versao)s) ct
+                 ON ct.ProductSubcategoryID = p.ProductSubcategoryID
+               UNION ALL
+               SELECT p.ProductID, 'U' FROM Production.Product p
+               JOIN Production.ProductSubcategory s ON s.ProductSubcategoryID = p.ProductSubcategoryID
+               JOIN CHANGETABLE(CHANGES Production.ProductCategory, %(versao)s) ct
+                 ON ct.ProductCategoryID = s.ProductCategoryID""",
+        )],
+        "stage": {
+            # StandardCost e ListPrice alimentam os indicadores de margem.
+            "produto": """
+                SELECT CASE WHEN p.ProductID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.id product_id, p.Name name, p.ProductNumber product_number, p.Color color,
+                       p.StandardCost standard_cost, p.ListPrice list_price,
+                       s.Name subcategoria, c.Name categoria
+                FROM #chaves k
+                LEFT JOIN Production.Product p ON p.ProductID = k.id
+                LEFT JOIN Production.ProductSubcategory s ON s.ProductSubcategoryID = p.ProductSubcategoryID
+                LEFT JOIN Production.ProductCategory c ON c.ProductCategoryID = s.ProductCategoryID""",
+        },
+    },
+    "cliente": {
+        "tabelas": ("Sales.Customer", "Person.Person", "Sales.Store"),
+        "chaves": [(
+            "chaves", "id",
+            "SELECT CustomerID id, 'I' op FROM Sales.Customer",
+            """SELECT ct.CustomerID id, ct.SYS_CHANGE_OPERATION op
+               FROM CHANGETABLE(CHANGES Sales.Customer, %(versao)s) ct
+               UNION ALL
+               SELECT c.CustomerID, 'U' FROM Sales.Customer c
+               JOIN CHANGETABLE(CHANGES Person.Person, %(versao)s) ct ON ct.BusinessEntityID = c.PersonID
+               UNION ALL
+               SELECT c.CustomerID, 'U' FROM Sales.Customer c
+               JOIN CHANGETABLE(CHANGES Sales.Store, %(versao)s) ct ON ct.BusinessEntityID = c.StoreID""",
+        )],
+        "stage": {
+            "cliente": """
+                SELECT CASE WHEN c.CustomerID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.id customer_id, c.PersonID person_id, c.StoreID store_id,
+                       p.FirstName first_name, p.MiddleName middle_name, p.LastName last_name,
+                       s.Name store_name
+                FROM #chaves k
+                LEFT JOIN Sales.Customer c ON c.CustomerID = k.id
+                LEFT JOIN Person.Person p ON p.BusinessEntityID = c.PersonID
+                LEFT JOIN Sales.Store s ON s.BusinessEntityID = c.StoreID""",
+        },
+    },
+    "territorio": {
+        "tabelas": ("Sales.SalesTerritory",),
+        "chaves": [(
+            "chaves", "id",
+            "SELECT TerritoryID id, 'I' op FROM Sales.SalesTerritory",
+            """SELECT ct.TerritoryID id, ct.SYS_CHANGE_OPERATION op
+               FROM CHANGETABLE(CHANGES Sales.SalesTerritory, %(versao)s) ct""",
+        )],
+        "stage": {
+            "territorio": """
+                SELECT CASE WHEN t.TerritoryID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.id territory_id, t.Name name, t.CountryRegionCode country_region_code,
+                       t.[Group] grupo
+                FROM #chaves k
+                LEFT JOIN Sales.SalesTerritory t ON t.TerritoryID = k.id""",
+        },
+    },
+    "vendedor": {
+        "tabelas": ("Sales.SalesPerson", "Person.Person"),
+        "chaves": [(
+            "chaves", "id",
+            "SELECT BusinessEntityID id, 'I' op FROM Sales.SalesPerson",
+            """SELECT ct.BusinessEntityID id, ct.SYS_CHANGE_OPERATION op
+               FROM CHANGETABLE(CHANGES Sales.SalesPerson, %(versao)s) ct
+               UNION ALL
+               SELECT s.BusinessEntityID, 'U' FROM Sales.SalesPerson s
+               JOIN CHANGETABLE(CHANGES Person.Person, %(versao)s) ct
+                 ON ct.BusinessEntityID = s.BusinessEntityID""",
+        )],
+        "stage": {
+            "vendedor": """
+                SELECT CASE WHEN s.BusinessEntityID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.id business_entity_id, p.FirstName first_name, p.MiddleName middle_name,
+                       p.LastName last_name
+                FROM #chaves k
+                LEFT JOIN Sales.SalesPerson s ON s.BusinessEntityID = k.id
+                LEFT JOIN Person.Person p ON p.BusinessEntityID = s.BusinessEntityID""",
+        },
+    },
+    # Cabeçalho e itens no mesmo grupo (mesmo snapshot): todo item alterado chega
+    # à stage junto com o cabeçalho atual do seu pedido.
+    "vendas": {
+        "tabelas": ("Sales.SalesOrderHeader", "Sales.SalesOrderDetail"),
+        "chaves": [
+            (
+                "itens", "pedido, item",
+                "SELECT SalesOrderID pedido, SalesOrderDetailID item, 'I' op FROM Sales.SalesOrderDetail",
+                """SELECT ct.SalesOrderID pedido, ct.SalesOrderDetailID item, ct.SYS_CHANGE_OPERATION op
+                   FROM CHANGETABLE(CHANGES Sales.SalesOrderDetail, %(versao)s) ct""",
+            ),
+            (
+                "pedidos", "id",
+                "SELECT SalesOrderID id, 'I' op FROM Sales.SalesOrderHeader",
+                """SELECT ct.SalesOrderID id, ct.SYS_CHANGE_OPERATION op
+                   FROM CHANGETABLE(CHANGES Sales.SalesOrderHeader, %(versao)s) ct
+                   UNION ALL
+                   SELECT pedido, 'U' FROM #itens""",
+            ),
+        ],
+        "stage": {
+            "pedido": """
+                SELECT CASE WHEN h.SalesOrderID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.id sales_order_id, CAST(h.OrderDate AS date) order_date,
+                       CAST(h.DueDate AS date) due_date, CAST(h.ShipDate AS date) ship_date,
+                       h.CustomerID customer_id, h.TerritoryID territory_id,
+                       h.SalesPersonID sales_person_id, h.OnlineOrderFlag online_order_flag, h.Status status
+                FROM #pedidos k
+                LEFT JOIN Sales.SalesOrderHeader h ON h.SalesOrderID = k.id""",
+            "item": """
+                SELECT CASE WHEN d.SalesOrderDetailID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
+                       k.pedido sales_order_id, k.item sales_order_detail_id, d.ProductID product_id,
+                       d.OrderQty order_qty, d.UnitPrice unit_price,
+                       d.UnitPriceDiscount unit_price_discount, d.LineTotal line_total
+                FROM #itens k
+                LEFT JOIN Sales.SalesOrderDetail d
+                  ON d.SalesOrderID = k.pedido AND d.SalesOrderDetailID = k.item""",
+        },
+    },
+}
 
 
-def obter_watermark(target):
-    target.execute(
-        """
-        INSERT INTO stage.etl_watermark (source_name)
-        VALUES ('sales')
-        ON CONFLICT (source_name) DO NOTHING
-        """
-    )
-    row = target.execute(
-        "SELECT last_modified_at FROM stage.etl_watermark WHERE source_name = 'sales'"
-    ).fetchone()
-    return row["last_modified_at"]
-
-
-def atualizar_watermark(target, cutoff):
-    target.execute(
-        """
-        UPDATE stage.etl_watermark
-        SET last_modified_at = %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE source_name = 'sales'
-        """,
-        (cutoff,),
-    )
-
-
-def limpar_stage(target):
-    target.execute(
-        """
-        TRUNCATE stage.produto, stage.cliente, stage.territorio,
-                 stage.vendedor, stage.pedido, stage.item
-        """
-    )
-
-
-def sincronizar_stage(etl_config, dw_config):
-    with target_connection(etl_config) as origin, target_connection(dw_config, "adventureworks_dw") as destino:
-        tabelas = (
-            "produto",
-            "cliente",
-            "territorio",
-            "vendedor",
-            "pedido",
-            "item",
+def estado(cur, grupo, anterior=None, identidade=None):
+    """Versão atual e identidade das tabelas do grupo, conferidas contra o checkpoint."""
+    inicios = []
+    for tabela in GRUPOS[grupo]["tabelas"]:
+        cur.execute(
+            """SELECT CHANGE_TRACKING_MIN_VALID_VERSION(OBJECT_ID(%s)),
+                      (SELECT begin_version FROM sys.change_tracking_tables
+                       WHERE object_id = OBJECT_ID(%s))""",
+            (tabela, tabela),
         )
-        destino.execute(
-            "TRUNCATE stage.produto, stage.cliente, stage.territorio, "
-            "stage.vendedor, stage.pedido, stage.item"
+        minimo, inicio = cur.fetchone()
+        if minimo is None or inicio is None:
+            raise RuntimeError("Change Tracking ausente. Execute a DAG adventureworks_preparacao.")
+        if anterior is not None and anterior < minimo:
+            raise RuntimeError(
+                f"Checkpoint de {grupo} expirado: apague a linha do grupo em etl.controle "
+                "para forçar uma nova carga completa."
+            )
+        inicios.append(str(inicio))
+    cur.execute("SELECT CHANGE_TRACKING_CURRENT_VERSION()")
+    versao = cur.fetchone()[0]
+    if versao is None or (anterior is not None and anterior > versao):
+        raise RuntimeError(f"Versão da origem incompatível com o checkpoint de {grupo}.")
+    cur.execute(
+        """SELECT CONVERT(nvarchar(128), value) FROM sys.extended_properties
+           WHERE class = 0 AND name = N'DWSourceEpoch'"""
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("Origem sem identificação. Execute a DAG adventureworks_preparacao.")
+    atual = "|".join([row[0], *inicios])
+    if identidade is not None and atual != identidade:
+        raise RuntimeError(
+            f"A identidade da origem mudou ({grupo}): a origem foi restaurada ou recriada."
         )
-        for tabela in tabelas:
-            rows = origin.execute(f"SELECT * FROM stage.{tabela}").fetchall()
-            if not rows:
-                continue
-            colunas = list(rows[0].keys())
-            placeholders = ", ".join(["%s"] * len(colunas))
-            destinos = ", ".join(colunas)
-            destino.cursor().executemany(
-                f"INSERT INTO stage.{tabela} ({destinos}) VALUES ({placeholders})",
-                [tuple(row.values()) for row in rows],
-            )
-        destino.commit()
+    return {"versao": versao, "identidade": atual}
 
 
-def extrair(source_config=None, etl_config=None, dw_config=None):
-    query = """
-    SELECT h.SalesOrderID AS sales_order_id,
-           d.SalesOrderDetailID AS sales_order_detail_id,
-           h.OrderDate AS order_date, d.OrderQty AS order_qty,
-           d.UnitPrice AS unit_price,
-           d.UnitPriceDiscount AS unit_price_discount,
-           p.ProductID AS product_id, p.Name AS product_name,
-           p.ProductNumber AS product_number, p.Color AS color,
-           p.StandardCost AS standard_cost, p.ListPrice AS list_price,
-           p.Size AS size, p.Weight AS weight,
-           pc.Name AS product_category, ps.Name AS product_subcategory,
-           c.CustomerID AS customer_id, per.FirstName, per.LastName,
-           CASE WHEN c.StoreID IS NULL THEN 'Pessoa' ELSE 'Loja' END AS customer_type,
-           st.TerritoryID AS territory_id, st.Name AS territory_name,
-           st.CountryRegionCode AS country_region, st.[Group] AS territory_group,
-           sp.BusinessEntityID AS salesperson_id,
-           sperson.FirstName AS salesperson_first_name,
-           sperson.LastName AS salesperson_last_name,
-           h.TaxAmt AS tax_amount, h.Freight AS freight_amount,
-           h.TotalDue AS total_due,
-           CASE WHEN d.ModifiedDate > h.ModifiedDate
-                THEN d.ModifiedDate ELSE h.ModifiedDate END AS modified_at
-    FROM Sales.SalesOrderDetail d
-    JOIN Sales.SalesOrderHeader h ON h.SalesOrderID = d.SalesOrderID
-    JOIN Production.Product p ON p.ProductID = d.ProductID
-    LEFT JOIN Production.ProductSubcategory ps
-        ON ps.ProductSubcategoryID = p.ProductSubcategoryID
-    LEFT JOIN Production.ProductCategory pc
-        ON pc.ProductCategoryID = ps.ProductCategoryID
-    JOIN Sales.Customer c ON c.CustomerID = h.CustomerID
-    LEFT JOIN Person.Person per ON per.BusinessEntityID = c.PersonID
-    LEFT JOIN Sales.SalesTerritory st ON st.TerritoryID = h.TerritoryID
-    LEFT JOIN Sales.SalesPerson sp ON sp.BusinessEntityID = h.SalesPersonID
-    LEFT JOIN Person.Person sperson ON sperson.BusinessEntityID = sp.BusinessEntityID
-    WHERE d.ModifiedDate > %s OR h.ModifiedDate > %s
-    ORDER BY modified_at, d.SalesOrderID, d.SalesOrderDetailID
-    """
-    if dw_config is None:
-        dw_config = etl_config
+def ler_origem(grupo, anterior=None, identidade=None):
+    """Lê o grupo em um único snapshot. Sem checkpoint, lê todas as chaves."""
+    definicao = GRUPOS[grupo]
+    with snapshot() as cur:
+        lote = estado(cur, grupo, anterior, identidade)
+        # 1. Chaves afetadas, sem duplicatas (MIN prioriza D < I < U).
+        for nome, colunas, completa, incremental in definicao["chaves"]:
+            consulta = completa if anterior is None else incremental
+            cur.execute(
+                f"SELECT {colunas}, MIN(op) op INTO #{nome} FROM ({consulta}) x GROUP BY {colunas}",
+                None if anterior is None else {"versao": anterior},
+            )
+        # 2. Linhas atuais dessas chaves, no formato da stage.
+        lote["tabelas"] = {}
+        for tabela, consulta in definicao["stage"].items():
+            cur.execute(consulta)
+            colunas = [c[0] for c in cur.description]
+            lote["tabelas"][tabela] = (colunas, cur.fetchall())
+    return lote
 
-    with source_connection(source_config) as source, target_connection(etl_config) as target:
-        cutoff = obter_watermark(target)
-        source_cursor = source.cursor(as_dict=True)
-        source_cursor.execute(query, (cutoff, cutoff))
-        rows = source_cursor.fetchall()
 
-        limpar_stage(target)
-        if not rows:
-            target.commit()
-            if dw_config is not None:
-                sincronizar_stage(etl_config, dw_config)
-            return {"linhas": 0, "watermark": cutoff.isoformat()}
+def checkpoint(conn, grupo):
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM etl.controle WHERE grupo = %s", (grupo,))
+        return cur.fetchone()
 
-        produtos = {r["product_id"]: (
-            r["product_id"], r["product_name"], r["product_number"], r["color"],
-            r["product_subcategory"], r["product_category"], r["standard_cost"],
-            r["list_price"], r["size"], r["weight"], r["product_id"] > 0,
-        ) for r in rows}
-        clientes = {r["customer_id"]: (
-            r["customer_id"],
-            " ".join(filter(None, (r["FirstName"], r["LastName"]))) or "Não informado",
-            r["customer_type"], r["territory_name"],
-        ) for r in rows}
-        territorios = {r["territory_id"] or 0: (
-            r["territory_id"] or 0, r["territory_name"] or "Sem território",
-            r["country_region"], r["territory_group"],
-        ) for r in rows}
-        vendedores = {r["salesperson_id"]: (
-            r["salesperson_id"],
-            " ".join(filter(None, (r["salesperson_first_name"],
-                                    r["salesperson_last_name"]))) or "Não informado",
-        ) for r in rows if r["salesperson_id"] is not None}
 
-        with target.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO stage.produto VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                list(produtos.values()),
+def extrair(grupo, execucao_id):
+    """Origem -> stage de um grupo. A stage do grupo é trocada em uma única transação."""
+    with postgres(BANCO_ETL) as conn:
+        state = checkpoint(conn, grupo)
+        anterior = state["versao"] if state else None
+        lote = ler_origem(grupo, anterior, state["identidade_origem"] if state else None)
+        linhas = 0
+        with conn.transaction():
+            # Impede duas extrações do mesmo grupo ao mesmo tempo.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("stage:" + grupo,))
+            with conn.cursor() as cur:
+                for tabela, (colunas, rows) in lote["tabelas"].items():
+                    cur.execute(f"TRUNCATE stage.{tabela}")
+                    with cur.copy(f"COPY stage.{tabela} ({','.join(colunas)}) FROM STDIN") as copy:
+                        for row in rows:
+                            copy.write_row(row)
+                    linhas += len(rows)
+            conn.execute(
+                """INSERT INTO stage.lote(grupo, execucao_id, versao_de, versao_ate, identidade_origem, linhas)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (grupo) DO UPDATE SET execucao_id = EXCLUDED.execucao_id,
+                       versao_de = EXCLUDED.versao_de, versao_ate = EXCLUDED.versao_ate,
+                       identidade_origem = EXCLUDED.identidade_origem, linhas = EXCLUDED.linhas,
+                       extraido_em = now()""",
+                (grupo, UUID(str(execucao_id)), anterior, lote["versao"], lote["identidade"], linhas),
             )
-            cur.executemany(
-                "INSERT INTO stage.cliente VALUES (%s,%s,%s,%s)",
-                list(clientes.values()),
-            )
-            cur.executemany(
-                "INSERT INTO stage.territorio VALUES (%s,%s,%s,%s)",
-                list(territorios.values()),
-            )
-            cur.executemany(
-                "INSERT INTO stage.vendedor VALUES (%s,%s)",
-                list(vendedores.values()),
-            )
-            pedidos = {r["sales_order_id"]: (
-                r["sales_order_id"], r["order_date"].date(), r["customer_id"],
-                r["territory_id"], r["salesperson_id"], r["tax_amount"],
-                r["freight_amount"], r["total_due"], r["modified_at"],
-            ) for r in rows}
-            cur.executemany(
-                """INSERT INTO stage.pedido
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                list(pedidos.values()),
-            )
-            cur.executemany(
-                """INSERT INTO stage.item
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                [
-                    (r["sales_order_id"], r["sales_order_detail_id"], r["product_id"],
-                     r["order_qty"], r["unit_price"], r["unit_price_discount"],
-                     r["modified_at"])
-                    for r in rows
-                ],
-            )
-        nova_modificacao = max(r["modified_at"] for r in rows)
-        atualizar_watermark(target, nova_modificacao)
-        target.commit()
-
-    if dw_config is not None:
-        sincronizar_stage(etl_config, dw_config)
-    return {"linhas": len(rows), "watermark": nova_modificacao.isoformat()}
+    return {
+        "grupo": grupo,
+        "modo": "completa" if anterior is None else "incremental",
+        "versao_de": anterior,
+        "versao_ate": lote["versao"],
+        "linhas_stage": {t: len(r) for t, (_, r) in lote["tabelas"].items()},
+    }
