@@ -1,19 +1,9 @@
-"""Extração incremental: origem (Change Tracking) -> stage no banco ETL.
-
-É a única parte do pipeline que acessa o banco de produção. Cada grupo lê só as
-chaves alteradas desde o seu checkpoint, por chave primária e dentro de um
-snapshot, e grava as linhas no formato da stage. Regras de negócio ficam na carga.
-"""
-
 from uuid import UUID
 
 from psycopg.rows import dict_row
 
 from .conexao import BANCO_ETL, postgres, snapshot
 
-# Cada grupo tem: as tabelas monitoradas, as chaves afetadas (carga completa ou
-# incremental) e a consulta que monta cada tabela da stage. %(versao)s é o
-# checkpoint do grupo. Chave sem linha na origem (LEFT JOIN nulo) = exclusão ('D').
 GRUPOS = {
     "produto": {
         "tabelas": ("Production.Product", "Production.ProductSubcategory", "Production.ProductCategory"),
@@ -33,7 +23,6 @@ GRUPOS = {
                  ON ct.ProductCategoryID = s.ProductCategoryID""",
         )],
         "stage": {
-            # StandardCost e ListPrice alimentam os indicadores de margem.
             "produto": """
                 SELECT CASE WHEN p.ProductID IS NULL THEN 'D' WHEN k.op = 'I' THEN 'I' ELSE 'U' END operacao,
                        k.id product_id, p.Name name, p.ProductNumber product_number, p.Color color,
@@ -110,8 +99,6 @@ GRUPOS = {
                 LEFT JOIN Person.Person p ON p.BusinessEntityID = s.BusinessEntityID""",
         },
     },
-    # Cabeçalho e itens no mesmo grupo (mesmo snapshot): todo item alterado chega
-    # à stage junto com o cabeçalho atual do seu pedido.
     "vendas": {
         "tabelas": ("Sales.SalesOrderHeader", "Sales.SalesOrderDetail"),
         "chaves": [
@@ -153,7 +140,6 @@ GRUPOS = {
 
 
 def estado(cur, grupo, anterior=None, identidade=None):
-    """Versão atual e identidade das tabelas do grupo, conferidas contra o checkpoint."""
     inicios = []
     for tabela in GRUPOS[grupo]["tabelas"]:
         cur.execute(
@@ -191,18 +177,15 @@ def estado(cur, grupo, anterior=None, identidade=None):
 
 
 def ler_origem(grupo, anterior=None, identidade=None):
-    """Lê o grupo em um único snapshot. Sem checkpoint, lê todas as chaves."""
     definicao = GRUPOS[grupo]
     with snapshot() as cur:
         lote = estado(cur, grupo, anterior, identidade)
-        # 1. Chaves afetadas, sem duplicatas (MIN prioriza D < I < U).
         for nome, colunas, completa, incremental in definicao["chaves"]:
             consulta = completa if anterior is None else incremental
             cur.execute(
                 f"SELECT {colunas}, MIN(op) op INTO #{nome} FROM ({consulta}) x GROUP BY {colunas}",
                 None if anterior is None else {"versao": anterior},
             )
-        # 2. Linhas atuais dessas chaves, no formato da stage.
         lote["tabelas"] = {}
         for tabela, consulta in definicao["stage"].items():
             cur.execute(consulta)
@@ -218,14 +201,12 @@ def checkpoint(conn, grupo):
 
 
 def extrair(grupo, execucao_id):
-    """Origem -> stage de um grupo. A stage do grupo é trocada em uma única transação."""
     with postgres(BANCO_ETL) as conn:
         state = checkpoint(conn, grupo)
         anterior = state["versao"] if state else None
         lote = ler_origem(grupo, anterior, state["identidade_origem"] if state else None)
         linhas = 0
         with conn.transaction():
-            # Impede duas extrações do mesmo grupo ao mesmo tempo.
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("stage:" + grupo,))
             with conn.cursor() as cur:
                 for tabela, (colunas, rows) in lote["tabelas"].items():

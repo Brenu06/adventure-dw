@@ -1,5 +1,3 @@
--- Todo lote extraído nesta execução precisa ter sido aplicado ao DW:
--- o checkpoint de cada grupo deve estar na versão e na execução do lote.
 SELECT etl.exigir(count(*) = 5, 'Validação falhou: a stage não tem os cinco grupos.')
 FROM stage.lote;
 SELECT etl.exigir(NOT EXISTS (

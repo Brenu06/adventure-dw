@@ -1,9 +1,6 @@
--- Carga da fato_venda: stage_pedido + stage_item -> dw.fato_venda.
--- Roda depois das dimensões; o arquivo inteiro é uma transação.
 SELECT pg_advisory_xact_lock(hashtext('carga:vendas'));
 SELECT dw.exigir(EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'vendas'),
                  'Lote de vendas ausente na stage.');
--- Todo item novo ou alterado precisa do cabeçalho do pedido na mesma stage.
 SELECT dw.exigir(NOT EXISTS (
            SELECT 1 FROM stage_item i
            WHERE i.operacao <> 'D'
@@ -11,8 +8,6 @@ SELECT dw.exigir(NOT EXISTS (
                              WHERE p.sales_order_id = i.sales_order_id AND p.operacao <> 'D')),
        'Item sem cabeçalho na stage de vendas.');
 
--- 1. Membros inferidos: chave que chegou na venda antes de chegar na dimensão
---    (as extrações correm em paralelo). A próxima carga da dimensão completa a linha.
 INSERT INTO dw.dim_produto (produto_id, nome, numero_produto, subcategoria, categoria, inferido)
 SELECT DISTINCT product_id, 'Não informado', 'N/I', 'Não informado', 'Não informado', true
 FROM stage_item WHERE operacao <> 'D'
@@ -30,19 +25,16 @@ SELECT DISTINCT sales_person_id, 'Não informado', true
 FROM stage_pedido WHERE operacao <> 'D' AND sales_person_id IS NOT NULL
 ON CONFLICT (vendedor_id) DO NOTHING;
 
--- 2. Exclusões: pedido excluído remove todos os itens; item excluído remove só o item.
 DELETE FROM dw.fato_venda f USING stage_pedido p
 WHERE p.operacao = 'D' AND f.pedido_id = p.sales_order_id;
 DELETE FROM dw.fato_venda f USING stage_item i
 WHERE i.operacao = 'D' AND f.pedido_id = i.sales_order_id AND f.item_id = i.sales_order_detail_id;
--- Carga completa: remove o que não existe mais na origem.
 DELETE FROM dw.fato_venda f
 WHERE EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'vendas' AND versao_de IS NULL)
   AND NOT EXISTS (SELECT 1 FROM stage_item i
                   WHERE i.sales_order_id = f.pedido_id AND i.sales_order_detail_id = f.item_id
                     AND i.operacao <> 'D');
 
--- 3. Cabeçalhos já traduzidos para as chaves substitutas do DW.
 CREATE TEMP TABLE pedido_dw ON COMMIT DROP AS
 SELECT p.sales_order_id AS pedido_id,
        to_char(p.order_date, 'YYYYMMDD')::integer AS data_pedido_sk,
@@ -59,7 +51,6 @@ LEFT JOIN dw.dim_territorio t ON t.territorio_id = p.territory_id
 LEFT JOIN dw.dim_vendedor v ON v.vendedor_id = p.sales_person_id
 WHERE p.operacao <> 'D';
 
--- 4. Cabeçalho alterado: atualiza os itens do pedido que já estavam no DW.
 UPDATE dw.fato_venda f
 SET data_pedido_sk = p.data_pedido_sk, data_vencimento_sk = p.data_vencimento_sk,
     data_envio_sk = p.data_envio_sk, cliente_sk = p.cliente_sk, territorio_sk = p.territorio_sk,
@@ -72,7 +63,6 @@ WHERE f.pedido_id = p.pedido_id
       (p.data_pedido_sk, p.data_vencimento_sk, p.data_envio_sk, p.cliente_sk,
        p.territorio_sk, p.vendedor_sk, p.canal_sk, p.status);
 
--- 5. Itens novos ou alterados (upsert pela chave pedido/item).
 WITH gravadas AS (
     INSERT INTO dw.fato_venda AS f
         (pedido_id, item_id, data_pedido_sk, data_vencimento_sk, data_envio_sk, produto_sk,

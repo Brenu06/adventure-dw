@@ -1,7 +1,5 @@
--- Banco ETL: checkpoint por grupo e auditoria de cada carga.
 CREATE SCHEMA IF NOT EXISTS etl;
 
--- Checkpoint por grupo de extração: cada grupo avança sozinho, depois da sua carga no DW.
 CREATE TABLE IF NOT EXISTS etl.controle (
     grupo text PRIMARY KEY,
     versao bigint NOT NULL,
@@ -9,7 +7,6 @@ CREATE TABLE IF NOT EXISTS etl.controle (
     execucao_id uuid NOT NULL,
     atualizado_em timestamptz NOT NULL DEFAULT now()
 );
--- Auditoria: uma linha por grupo em cada execução (linhas na stage e gravadas no DW).
 CREATE TABLE IF NOT EXISTS etl.carga (
     execucao_id uuid NOT NULL,
     grupo text NOT NULL,
@@ -22,7 +19,6 @@ CREATE TABLE IF NOT EXISTS etl.carga (
     PRIMARY KEY (execucao_id, grupo)
 );
 
--- Interrompe a transação com uma mensagem clara quando uma regra não é atendida.
 CREATE OR REPLACE FUNCTION etl.exigir(condicao boolean, mensagem text) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -31,7 +27,6 @@ BEGIN
     END IF;
 END $$;
 
--- Chamada depois do commit no DW: registra a auditoria e avança o checkpoint do grupo.
 CREATE OR REPLACE FUNCTION etl.registrar_carga(p_grupo text, p_gravadas integer) RETURNS integer
 LANGUAGE plpgsql AS $$
 DECLARE l stage.lote%ROWTYPE;

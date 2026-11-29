@@ -25,3 +25,6 @@ saidas/
 TESTE.md
 apoio1.md
 apoio2.md
+
+# Arquivos de configuração do sistema operacional não devem ser versionados.
+docs

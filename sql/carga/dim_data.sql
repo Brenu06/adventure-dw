@@ -1,5 +1,3 @@
--- Carga da dim_data: cria os dias usados pelos pedidos da stage (pedido, vencimento, envio).
--- Não tem checkpoint próprio: depende do lote de vendas e pode ser repetida sem efeito.
 SELECT pg_advisory_xact_lock(hashtext('carga:data'));
 
 WITH gravadas AS (

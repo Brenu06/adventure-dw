@@ -1,5 +1,3 @@
--- Carga da dim_cliente: stage_cliente -> dw.dim_cliente (SCD Tipo 1).
--- O nome vem da loja ou da pessoa; o tipo é derivado das chaves da origem.
 SELECT pg_advisory_xact_lock(hashtext('carga:cliente'));
 SELECT dw.exigir(EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'cliente'),
                  'Lote de cliente ausente na stage.');

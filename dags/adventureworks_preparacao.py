@@ -1,9 +1,3 @@
-"""Preparação explícita da origem e dos bancos (uma vez e depois semanalmente).
-
-Restaura o AdventureWorks se ele não existir, habilita o Change Tracking e cria as
-estruturas nos bancos ETL e DW. Repetir a DAG não altera os dados já carregados.
-"""
-
 from datetime import datetime, timedelta, timezone
 
 from airflow.sdk import TaskGroup, dag, task
@@ -11,7 +5,6 @@ from airflow.sdk import TaskGroup, dag, task
 
 @dag(
     dag_id="adventureworks_preparacao",
-    # Domingo às 19h de Brasília (22h UTC), antes da carga diária.
     schedule="0 22 * * 0",
     start_date=datetime(2026, 10, 21, tzinfo=timezone.utc),
     catchup=False,

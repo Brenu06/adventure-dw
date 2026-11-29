@@ -1,9 +1,3 @@
-"""Preparação explícita: restaura a origem, habilita o Change Tracking e cria as estruturas.
-
-Estas funções alteram a origem ou os bancos e por isso só rodam na DAG de preparação.
-Todas podem ser repetidas sem alterar dados já carregados.
-"""
-
 from pathlib import Path
 import re
 
@@ -16,7 +10,6 @@ BACKUP = "/var/opt/mssql/backup/AdventureWorks2016.bak"
 
 
 def restaurar_origem():
-    """Restaura o backup só se o banco ainda não existir (nunca usa REPLACE)."""
     nome = nome_banco_origem()
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,60}", nome or ""):
         raise ValueError("Nome de banco de origem inválido.")
@@ -50,7 +43,6 @@ def restaurar_origem():
 
 
 def preparar_origem():
-    """Habilita Change Tracking e isolamento snapshot na origem (sql/origem.sql)."""
     conn = origem()
     try:
         cur = conn.cursor()
@@ -67,7 +59,6 @@ def preparar_origem():
 
 
 def criar_estruturas():
-    """Cria o banco DW e as estruturas: stage e controle no ETL; modelo estrela e KPIs no DW."""
     with postgres(BANCO_ETL) as conn:
         if not conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (BANCO_DW,)).fetchone():
             conn.execute(f"CREATE DATABASE {BANCO_DW}")

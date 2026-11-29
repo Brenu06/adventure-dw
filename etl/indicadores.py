@@ -1,5 +1,3 @@
-"""Leitura dos dez indicadores (views de sql/kpis.sql) e da auditoria da execução."""
-
 from datetime import date, datetime
 from decimal import Decimal
 import json
@@ -9,7 +7,6 @@ from psycopg.rows import dict_row
 
 from .conexao import BANCO_DW, BANCO_ETL, postgres
 
-# View -> ordenação usada na leitura (as views não garantem ordem por si só).
 INDICADORES = {
     "kpi_01_margem_bruta": "",
     "kpi_02_variacao_anual": "ORDER BY ano, mes",
@@ -24,7 +21,6 @@ INDICADORES = {
 }
 
 
-# Decimal vira texto no JSON para preservar a precisão; datas usam o formato ISO.
 def _json_value(value):
     if isinstance(value, (Decimal, UUID)):
         return str(value)
@@ -38,7 +34,6 @@ def _serializavel(dados):
 
 
 def kpi(nome):
-    """Linhas de um indicador, já serializáveis (o resultado vai para o XCom)."""
     if nome not in INDICADORES:
         raise ValueError(f"Indicador desconhecido: {nome}")
     with postgres(BANCO_DW) as dw, dw.cursor(row_factory=dict_row) as cur:
@@ -47,7 +42,6 @@ def kpi(nome):
 
 
 def auditoria(execucao_id):
-    """Linhas de etl.carga gravadas nesta execução (uma por grupo)."""
     with postgres(BANCO_ETL) as etl, etl.cursor(row_factory=dict_row) as cur:
         cur.execute(
             "SELECT * FROM etl.carga WHERE execucao_id = %s ORDER BY grupo",

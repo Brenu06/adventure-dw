@@ -1,4 +1,3 @@
--- Carga da dim_territorio: stage_territorio -> dw.dim_territorio (SCD Tipo 1).
 SELECT pg_advisory_xact_lock(hashtext('carga:territorio'));
 SELECT dw.exigir(EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'territorio'),
                  'Lote de território ausente na stage.');
@@ -7,7 +6,6 @@ UPDATE dw.dim_territorio d SET ativo_origem = false, atualizado_em = now()
 FROM stage_territorio s
 WHERE s.operacao = 'D' AND s.territory_id = d.territorio_id AND d.ativo_origem;
 
--- O membro 0 ("Não informado") não vem da origem e nunca é inativado.
 UPDATE dw.dim_territorio d SET ativo_origem = false, atualizado_em = now()
 WHERE d.territorio_id <> 0 AND d.ativo_origem AND NOT d.inferido
   AND EXISTS (SELECT 1 FROM stage_lote WHERE grupo = 'territorio' AND versao_de IS NULL)

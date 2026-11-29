@@ -1,16 +1,9 @@
-"""Acesso aos bancos a partir das Connections cadastradas no Airflow.
-
-O código nunca lê senhas de arquivos ou variáveis de ambiente: usa apenas os IDs
-das Connections. As mensagens de erro não expõem host, usuário ou senha.
-"""
-
 from contextlib import contextmanager
 
 from airflow.sdk import Connection
 import psycopg
 import pymssql
 
-# Origem OLTP (SQL Server) e servidor PostgreSQL com os bancos ETL e DW.
 ORIGEM = "adventureworks_source"
 ETL = "adventureworks_etl"
 BANCO_ETL = "adventureworks_etl"
@@ -31,7 +24,6 @@ def nome_banco_origem():
 
 
 def origem(database=None):
-    """Conexão com o SQL Server. Sem `database`, usa o banco da Connection."""
     c = _connection(ORIGEM, "mssql")
     try:
         return pymssql.connect(
@@ -51,7 +43,6 @@ def origem(database=None):
 
 @contextmanager
 def snapshot():
-    """Transação de leitura em isolamento SNAPSHOT: estado consistente, sem bloquear a origem."""
     conn = origem()
     try:
         cur = conn.cursor()
@@ -63,13 +54,11 @@ def snapshot():
             "Leitura no SQL Server falhou; confira permissões, tabelas e isolamento snapshot."
         ) from None
     finally:
-        # Fechar a conexão também desfaz uma leitura interrompida.
         conn.close()
 
 
 @contextmanager
 def postgres(database):
-    """Conexão autocommit com um dos bancos do servidor PostgreSQL (ETL ou DW)."""
     c = _connection(ETL, "postgres")
     try:
         with psycopg.connect(

@@ -1,10 +1,5 @@
--- Banco ETL, área de stage: recebe da origem só os registros alterados, ainda com
--- as chaves e nomes do OLTP. As regras de negócio ficam na carga do DW, o que
--- mantém curta a leitura no banco de produção.
 CREATE SCHEMA IF NOT EXISTS stage;
 
--- Um lote por grupo: faixa de versões do Change Tracking extraída.
--- versao_de NULL indica carga completa.
 CREATE TABLE IF NOT EXISTS stage.lote (
     grupo text PRIMARY KEY,
     execucao_id uuid NOT NULL,
@@ -15,7 +10,6 @@ CREATE TABLE IF NOT EXISTS stage.lote (
     extraido_em timestamptz NOT NULL DEFAULT now()
 );
 
--- operacao: I = inserido, U = alterado (ou afetado por tabela relacionada), D = excluído.
 CREATE TABLE IF NOT EXISTS stage.produto (
     operacao char(1) NOT NULL CHECK (operacao IN ('I','U','D')),
     product_id integer PRIMARY KEY,
@@ -39,7 +33,6 @@ CREATE TABLE IF NOT EXISTS stage.vendedor (
     business_entity_id integer PRIMARY KEY,
     first_name text, middle_name text, last_name text
 );
--- Cabeçalhos de todos os pedidos afetados (alterados ou com itens alterados).
 CREATE TABLE IF NOT EXISTS stage.pedido (
     operacao char(1) NOT NULL CHECK (operacao IN ('I','U','D')),
     sales_order_id integer PRIMARY KEY,

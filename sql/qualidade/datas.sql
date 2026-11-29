@@ -1,4 +1,3 @@
--- Vencimento e envio não podem ser anteriores à data do pedido.
 SELECT dw.exigir(NOT EXISTS (
     SELECT 1 FROM dw.fato_venda f
     JOIN dw.dim_data p ON p.data_sk = f.data_pedido_sk

@@ -1,5 +1,3 @@
-"""Interfaces públicas do ETL usadas pelas DAGs."""
-
 from .etl import CARGAS, carregar, verificar_origem
 from .extracao import GRUPOS, extrair
 from .indicadores import INDICADORES, auditoria, kpi
