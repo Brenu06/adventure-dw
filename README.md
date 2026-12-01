@@ -55,7 +55,9 @@ Dimensões:
 - `dim_vendedor`: membro 0 para vendas sem vendedor (online);
 - `dim_canal`: revendedor ou online.
 
-Diagrama em [docs/modelo_estrela.puml](docs/modelo_estrela.puml) e detalhes em [docs/dicionario_dados.md](docs/dicionario_dados.md).
+![Modelo estrela](docs/img/modelo_estrela.png)
+
+Fonte do diagrama em [docs/modelo_estrela.puml](docs/modelo_estrela.puml) (para regerar a imagem: `docker run --rm -v "${PWD}/docs:/data" plantuml/plantuml -tpng -o /data/img /data/modelo_estrela.puml`) e detalhes em [docs/dicionario_dados.md](docs/dicionario_dados.md).
 
 ## Carga incremental com stage
 
@@ -84,6 +86,8 @@ Cada dimensão começa assim que a sua extração termina; a fato espera todas a
 O código não contém senhas: usa apenas os IDs das Connections `adventureworks_source` (Microsoft SQL Server) e `adventureworks_etl` (Postgres), cadastradas manualmente em **Admin → Connections**. O `.env`, fora do Git, serve só para o Docker Compose criar os bancos e o login do Airflow.
 
 ## Indicadores
+
+Scripts dos indicadores em [INDICADORES.md](INDICADORES.md); consultas prontas para o DBeaver em [sql/consultas_indicadores.sql](sql/consultas_indicadores.sql).
 
 Todos partem de `dw.vw_venda_expedida` (itens de pedidos expedidos, `status = 5`). "Receita" é a receita líquida, após descontos, sem impostos e frete.
 

@@ -1,42 +1,59 @@
 @startuml modelo_estrela
-' Modelo estrela do DW AdventureWorks (esquema dw, banco adventureworks_dw).
-' Gerar imagem: docker run --rm -v "${PWD}/docs:/data" plantuml/plantuml -tpng /data/modelo_estrela.puml
-skinparam linetype ortho
+' Gerar a imagem (na raiz do projeto):
+' docker run --rm -v "${PWD}/docs:/data" plantuml/plantuml -tpng -o /data/img /data/modelo_estrela.puml
+skinparam dpi 200
 skinparam shadowing false
-skinparam defaultFontName Arial
-skinparam defaultFontSize 12
+skinparam linetype ortho
+skinparam nodesep 120
+skinparam ranksep 80
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 13
+skinparam ArrowColor #5B6770
+skinparam ArrowThickness 1.3
+skinparam ArrowFontSize 12
+skinparam ArrowFontColor #33473A
+skinparam ArrowFontStyle italic
 skinparam class {
-  BackgroundColor #FFFFFF
-  BorderColor #333333
-  HeaderBackgroundColor #E3EEDA
+  BackgroundColor #E8F1EA
+  BorderColor #4F6F5A
+  HeaderBackgroundColor #E8F1EA
+}
+skinparam legend {
+  BackgroundColor #F4F4F4
+  BorderColor #8A8A8A
+  FontSize 13
 }
 hide circle
-hide methods
+hide stereotype
 
-class "dw.fato_venda" as fato #FDF1D8 {
-  <b>PK pedido_id</b> : integer
-  <b>PK item_id</b> : integer
-  FK data_pedido_sk : integer
-  FK data_vencimento_sk : integer
-  FK data_envio_sk : integer
-  FK produto_sk : bigint
-  FK cliente_sk : bigint
-  FK territorio_sk : bigint
-  FK vendedor_sk : bigint
-  FK canal_sk : smallint
-  status : smallint
-  quantidade : integer
-  preco_unitario : numeric[19,4]
-  taxa_desconto : numeric[9,4]
-  receita_liquida : numeric[28,8]
-  receita_bruta : numeric [gerada]
-  valor_desconto : numeric [gerada]
-  versao_origem : bigint
-  carregado_em : timestamptz
+entity "<b>dim_produto</b>" as produto {
+  **PK produto_sk** : bigint
+  --
+  produto_id : integer  <i>(NK)</i>
+  nome : text
+  numero_produto : text
+  cor : text
+  custo_padrao : numeric(19,4)
+  preco_lista : numeric(19,4)
+  subcategoria : text
+  categoria : text
+  .. controle ..
+  ativo_origem, inferido, atualizado_em
 }
 
-class "dw.dim_data" as data {
-  <b>PK data_sk</b> : integer [AAAAMMDD]
+entity "<b>dim_cliente</b>" as cliente {
+  **PK cliente_sk** : bigint
+  --
+  cliente_id : integer  <i>(NK)</i>
+  nome : text
+  tipo : text  <i>(Loja | Pessoa)</i>
+  .. controle ..
+  ativo_origem, inferido, atualizado_em
+}
+
+entity "<b>dim_data</b>\n<size:11><i>papéis: pedido, vencimento, envio</i></size>" as data {
+  **PK data_sk** : integer  <i>(AAAAMMDD)</i>
+  --
   data : date
   ano : smallint
   trimestre : smallint
@@ -47,60 +64,69 @@ class "dw.dim_data" as data {
   inicio_mes : date
 }
 
-class "dw.dim_produto" as produto {
-  <b>PK produto_sk</b> : bigint
-  produto_id : integer [NK]
-  nome : text
-  numero_produto : text
-  cor : text
-  custo_padrao : numeric[19,4]
-  preco_lista : numeric[19,4]
-  subcategoria : text
-  categoria : text
-  ativo_origem : boolean
-  inferido : boolean
-  atualizado_em : timestamptz
+entity "<b>fato_venda</b>\n<size:11><i>grão: um item de pedido</i></size>" as fato #FFF3D6 {
+  **PK pedido_id** : integer  <i>(degenerada)</i>
+  **PK item_id** : integer
+  --
+  FK data_pedido_sk : integer
+  FK data_vencimento_sk : integer
+  FK data_envio_sk : integer  <i>(nulo)</i>
+  FK produto_sk : bigint
+  FK cliente_sk : bigint
+  FK territorio_sk : bigint
+  FK vendedor_sk : bigint
+  FK canal_sk : smallint
+  status : smallint  <i>(5 = expedido)</i>
+  -- medidas aditivas --
+  quantidade : integer
+  receita_bruta : numeric  <i>(gerada)</i>
+  valor_desconto : numeric  <i>(gerada)</i>
+  receita_liquida : numeric(28,8)
+  -- não aditivas --
+  preco_unitario : numeric(19,4)
+  taxa_desconto : numeric(9,4)
+  -- controle do ETL --
+  versao_origem : bigint
+  carregado_em : timestamptz
 }
 
-class "dw.dim_cliente" as cliente {
-  <b>PK cliente_sk</b> : bigint
-  cliente_id : integer [NK]
-  nome : text
-  tipo : text
-  ativo_origem : boolean
-  inferido : boolean
-  atualizado_em : timestamptz
+entity "<b>dim_canal</b>" as canal {
+  **PK canal_sk** : smallint
+  --
+  nome : text  <i>(Revendedor | Online)</i>
 }
 
-class "dw.dim_territorio" as territorio {
-  <b>PK territorio_sk</b> : bigint
-  territorio_id : integer [NK]
+entity "<b>dim_territorio</b>" as territorio {
+  **PK territorio_sk** : bigint  <i>(0 = não informado)</i>
+  --
+  territorio_id : integer  <i>(NK)</i>
   nome : text
   pais_codigo : text
   grupo : text
-  ativo_origem : boolean
-  inferido : boolean
-  atualizado_em : timestamptz
+  .. controle ..
+  ativo_origem, inferido, atualizado_em
 }
 
-class "dw.dim_vendedor" as vendedor {
-  <b>PK vendedor_sk</b> : bigint
-  vendedor_id : integer [NK]
+entity "<b>dim_vendedor</b>" as vendedor {
+  **PK vendedor_sk** : bigint  <i>(0 = sem vendedor)</i>
+  --
+  vendedor_id : integer  <i>(NK)</i>
   nome : text
-  ativo_origem : boolean
-  inferido : boolean
-  atualizado_em : timestamptz
+  .. controle ..
+  ativo_origem, inferido, atualizado_em
 }
 
-class "dw.dim_canal" as canal {
-  <b>PK canal_sk</b> : smallint
-  nome : text
-}
+produto ||-down-o{ fato
+cliente ||-down-o{ fato
+data ||-right-o{ fato : pedido
+data ||-right-o{ fato : vencimento
+data |o-right-o{ fato : envio
+fato }o-right-|| canal
+fato }o-down-|| territorio
+fato }o-down-|| vendedor
 
-data "1" -- "N" fato : pedido /\nvencimento /\nenvio
-produto "1" -- "N" fato
-cliente "1" -- "N" fato
-fato "N" -- "1" territorio
-fato "N" -- "1" vendedor
-fato "N" -- "1" canal
+legend bottom
+  **PK** chave primária · **FK** chave estrangeira · **NK** chave natural da origem
+  Todas as dimensões são SCD Tipo 1. **custo_padrao** é a base da margem estimada (KPI 1).
+endlegend
 @enduml
